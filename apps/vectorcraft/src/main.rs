@@ -21,6 +21,8 @@
 //! keyboard isn't confined.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(feature = "assistant-integrated")]
+mod assistant_host;
 mod automation_args;
 mod caps_lock;
 mod clipboard;
@@ -146,6 +148,7 @@ Options:
                                  VectorCraft starts normally (Help › Safe Mode); the
                                  files open in a new window, as with --new-instance
   --version                     Print the version and exit
+  --assistant-info              Print the integrated build stamp and exit
   -h, --help                     Print this help and exit
   --                             Treat every argument after it as a file
 
@@ -195,6 +198,19 @@ fn read_command_line(
             "--in-window-menus" => in_window_menus = true,
             "--new-instance" => new_instance = true,
             "--safe-mode" => safe_mode = true,
+            "--assistant-info" => {
+                #[cfg(feature = "assistant-integrated")]
+                {
+                    let sha = option_env!("VECTORCRAFT_BUILD_SHA").unwrap_or("unknown");
+                    let protocol = vectorcraft_ui_egui::assistant_protocol();
+                    let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("assistant-integrated {protocol} {sha}\n").as_bytes());
+                    return Err(std::process::ExitCode::SUCCESS);
+                }
+                #[cfg(not(feature = "assistant-integrated"))]
+                {
+                    return Err(std::process::ExitCode::FAILURE);
+                }
+            }
             "--version" => {
                 println!("vectorcraft {}", env!("CARGO_PKG_VERSION"));
                 return Err(std::process::ExitCode::SUCCESS);
@@ -462,6 +478,11 @@ fn main() -> std::process::ExitCode {
                 let stopped = safe_mode::begin_launch(launch_dir.as_deref(), safe_mode_flag);
                 prefs_dir::attach_plugin_store(&mut session);
                 let mut app = VectorcraftApp::new(session, services(cc.winit_window().cloned(), cc.egui_ctx.clone()));
+                #[cfg(feature = "assistant-integrated")]
+                {
+                    app.set_assistant_host_factory(assistant_host::make_host);
+                    app.enable_shared_assistant();
+                }
                 app.set_startup_update_check(true);
                 load_prefs(&mut app, saved);
                 safe_mode::after_start(&mut app, stopped);

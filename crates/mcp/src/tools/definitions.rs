@@ -96,6 +96,13 @@ pub fn tool_definitions() -> Vec<Value> {
     let empty = || obj(json!({}), &[]);
     vec![
         tool(
+            "assistant_control",
+            "Control assistant",
+            "Open, close, send to, stop or inspect the assistant in the connected app. The assistant must be enabled.",
+            obj(json!({"action":{"type":"string","enum":["open","close","send","stop","status"]}, "text": string("Prompt for send")}), &["action"]),
+            false,
+        ),
+        tool(
             "command_list",
             "List commands",
             "Discover command ids, labels, parameter descriptions and enabled state. Returns an array. The whole catalogue is large: narrow it with filter (or query), menu, and brief. list_commands lists the same commands; it takes enabledOnly instead of enabled_only and returns {count, commands}.",

@@ -13,8 +13,12 @@ workspace = true
 default = ["wgpu", "accessibility"]
 wgpu = ["eframe/wgpu", "dep:winsafe"]
 accessibility = ["eframe/accesskit"]
+assistant-integrated = ["dep:vectorcraft-mcp", "dep:craft-ai-core", "dep:craft-ai-native"]
 
 [dependencies]
+vectorcraft-mcp = { workspace = true, optional = true }
+craft-ai-core = { git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3", optional = true }
+craft-ai-native = { git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3", optional = true }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-text = { workspace = true }

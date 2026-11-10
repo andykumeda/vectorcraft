@@ -23,6 +23,11 @@ macro_rules! tl {
 }
 
 pub mod addons;
+mod assistant;
+#[cfg(not(target_arch = "wasm32"))]
+pub use assistant::protocol as assistant_protocol;
+#[cfg(not(target_arch = "wasm32"))]
+pub use assistant::{AssistantControl, AssistantHostFactory};
 pub mod background;
 mod brand;
 pub mod canvas;
@@ -123,6 +128,8 @@ pub use services::{
 use state::{GeometryStamp, InputGeneration, PendingScreenshot, QueuedScreenshot};
 pub(crate) use state::{InputFrame, take_frame_once};
 
+type AssistantInputGuard = (Option<(u64, u32)>, u64, u64);
+
 pub struct VectorcraftApp {
     pub session: Session,
     pub ui: UiState,
@@ -151,6 +158,9 @@ pub struct VectorcraftApp {
     /// Commands run through [`Self::run`] so far: the native menu bar reads its rows again when it
     /// moves ([`native_menu::sync`]).
     run_count: u64,
+    assistant: assistant::Assistant,
+    assistant_control_tx: std::sync::mpsc::Sender<ControlRequest>,
+    assistant_control_rx: Receiver<ControlRequest>,
     control_rx: Option<Receiver<ControlRequest>>,
     /// A `ui.pointer` request taken from the channel while synthetic input sent before it was not
     /// yet applied: it runs, ahead of the channel, on the first frame after that input is applied.
@@ -339,6 +349,14 @@ pub struct VectorcraftApp {
     injected_events: Vec<egui::Event>,
     /// The document, dialog and focus an injected batch belongs to.
     injected_generation: InputGeneration,
+    /// Assistant origin for the entire queued and injected synthetic sequence.
+    assistant_input_guard: Option<AssistantInputGuard>,
+    /// Reply only after the assistant's synthetic sequence has been consumed.
+    assistant_input_reply: Option<(std::sync::mpsc::Sender<ControlResponse>, ControlResponse)>,
+    /// Whether the app's root UI actually handled the current assistant input batch.
+    assistant_input_handled: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    assistant_input_cancel: Option<craft_ai_native::Cancellation>,
     /// The end-of-pass observer was installed on the context.
     injected_settle_hook: bool,
     /// A settled UI pass consumed the injected batch (read by the next host iteration).

@@ -1825,3 +1825,27 @@ fn add_text_reports_overflow_and_takes_a_fit() {
     let point = made(&call(&mut s, 3, "add_text", json!({"text": "NEON DRIVE", "x": 0, "y": 300, "size": 60})));
     assert!(point.get("overflow").is_none(), "{point}");
 }
+
+#[test]
+fn assistant_control_routes_to_the_live_app_without_recursive_calls() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    struct Recording(Rc<RefCell<Vec<(String, Value)>>>);
+    impl Backend for Recording {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0.borrow_mut().push((method.into(), params));
+            Ok(json!({"accepted": true}))
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut server = Server::new(Box::new(Recording(seen.clone())));
+    let result = call(&mut server, 1, "assistant_control", json!({"action":"send","text":"hello"}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(seen.borrow()[0], ("ui.assistant.send".into(), json!({"text":"hello"})));
+}

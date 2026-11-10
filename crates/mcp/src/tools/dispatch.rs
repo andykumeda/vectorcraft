@@ -74,6 +74,19 @@ fn filter_commands(all: Value, a: &Args) -> Value {
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, String> {
     let j = |v: Value| Ok(ToolResult::json(&v));
     match name {
+        "assistant_control" => {
+            check_tool_arguments(name, a)?;
+            let action = req_str(a, "action")?;
+            let (method, params) = match action {
+                "open" => ("ui.assistant", json!({"value":true})),
+                "close" => ("ui.assistant", json!({"value":false})),
+                "send" => ("ui.assistant.send", json!({"text":req_str(a, "text")?})),
+                "stop" => ("ui.assistant.stop", json!({})),
+                "status" => ("ui.assistant.status", json!({})),
+                _ => return Err("unknown assistant action".into()),
+            };
+            j(b.call(method, params)?)
+        }
         "command_list" => {
             let all = b.call("engine.commands", json!({}))?;
             let mut filters = a.clone();

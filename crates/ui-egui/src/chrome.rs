@@ -69,6 +69,9 @@ pub fn app_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
                 app.run("app.home", json!({})).ok();
             }
             ui.add_space(2.0);
+            if app.assistant.enabled && widgets::icon_button(ui, "wand-sparkles", tl!("Assistant"), app.assistant.open, 20.0).clicked() {
+                crate::assistant::set_open(app, !app.assistant.open);
+            }
             // With the macOS menu bar the menus are at the top of the screen instead.
             let menus_end = if app.services.native_menu.is_some() { ui.cursor().min.x } else { menus::menu_bar(app, ui) };
             // The right-side group fills the space after the menus from the right; when it runs

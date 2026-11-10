@@ -34,6 +34,79 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
 }
 
 #[test]
+fn assistant_request_rejects_a_changed_document_view_before_running() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let (mut request, reply) =
+        ControlRequest::new("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}));
+    request.assistant_window = Some(Some((uid, 1)));
+    tx.send(request).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+    app.drain_control(&egui::Context::default());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("window changed"), "{result}");
+}
+
+#[test]
+fn assistant_request_runs_on_the_authorized_document_view() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let (mut request, reply) =
+        ControlRequest::new("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}));
+    request.assistant_window = Some(Some((uid, 1)));
+    tx.send(request).unwrap();
+    app.drain_control(&egui::Context::default());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+}
+
+#[test]
+fn closed_and_reopened_assistant_rejects_a_delayed_old_request() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let (mut request, reply) =
+        ControlRequest::new("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}));
+    request.assistant_window = app.assistant.window;
+    request.assistant_epoch = Some(app.assistant.epoch);
+    tx.send(request).unwrap();
+    crate::assistant::set_open(&mut app, false);
+    crate::assistant::set_open(&mut app, true);
+    app.drain_control(&egui::Context::default());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("closed or reopened"), "{result}");
+}
+
+#[test]
+fn assistant_request_rejects_a_closed_and_recreated_numbered_view() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let (mut request, reply) =
+        ControlRequest::new("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}));
+    request.assistant_window = Some(Some((uid, 2)));
+    request.assistant_views_generation = Some(app.canvas.windows.views.generation);
+    tx.send(request).unwrap();
+    crate::doc_windows::close_current(&mut app).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+    assert_eq!(crate::doc_windows::current(&app), Some((0, 2)));
+    app.drain_control(&egui::Context::default());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("views changed"), "{result}");
+}
+
+#[test]
 fn control_lists_and_selects_optional_addon_tools() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
     let listed = input_request(&mut app, "ui.tool.list", json!({}));
@@ -699,4 +772,177 @@ fn dialog_set_refuses_a_field_the_dialog_does_not_have() {
     );
     app.ui.dialog = None;
     assert_eq!(input_request(&mut app, "ui.dialog.set", json!({"field": "name", "value": "A"}))["error"], "no dialog open");
+}
+
+fn queue_assistant_key(app: &mut VectorcraftApp, sender: &std::sync::mpsc::Sender<ControlRequest>) -> std::sync::mpsc::Receiver<Value> {
+    let (mut request, reply) = ControlRequest::new("ui.key", json!({"key": "B", "text": "B"}));
+    request.assistant_window = app.assistant.window;
+    request.assistant_epoch = Some(app.assistant.epoch);
+    request.assistant_views_generation = Some(app.assistant.views_generation);
+    sender.send(request).unwrap();
+    app.drain_control(&egui::Context::default());
+    assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "success waits for delivery");
+    reply
+}
+
+#[test]
+fn assistant_key_is_discarded_if_the_view_changes_before_injection() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let reply = queue_assistant_key(&mut app, &sender);
+    app.run("window.newWindow", json!({})).unwrap();
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut raw);
+    assert!(raw.events.is_empty(), "old assistant input must not reach the new view");
+    assert!(app.synthetic.is_empty());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("discarded"));
+}
+
+#[test]
+fn assistant_key_is_removed_if_the_view_changes_after_injection() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let reply = queue_assistant_key(&mut app, &sender);
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&ctx, &mut raw);
+    assert!(!raw.events.is_empty());
+    app.run("window.newWindow", json!({})).unwrap();
+    app.raw_input_hook(&ctx, &mut raw);
+    assert!(raw.events.is_empty(), "an already-injected old batch must be removed");
+    assert!(app.synthetic.is_empty());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("discarded"));
+}
+
+#[test]
+fn assistant_key_is_removed_after_panel_close_and_reopen() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let reply = queue_assistant_key(&mut app, &sender);
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&ctx, &mut raw);
+    assert!(!raw.events.is_empty());
+    crate::assistant::set_open(&mut app, false);
+    crate::assistant::set_open(&mut app, true);
+    app.raw_input_hook(&ctx, &mut raw);
+    assert!(raw.events.is_empty(), "the prior panel's input must not reach its replacement");
+    assert!(app.synthetic.is_empty());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("discarded"));
+}
+
+#[test]
+fn assistant_key_is_discarded_if_a_view_number_is_reused_before_injection() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let reply = queue_assistant_key(&mut app, &sender);
+    crate::doc_windows::close_current(&mut app).unwrap();
+    app.run("window.newWindow", json!({})).unwrap();
+    assert_eq!(crate::doc_windows::current(&app), Some((0, 2)));
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut raw);
+    assert!(raw.events.is_empty(), "a new view with the same number is not the authorized view");
+    assert!(app.synthetic.is_empty());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("discarded"));
+}
+
+#[test]
+fn assistant_key_succeeds_only_after_the_ui_consumes_it() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    let ctx = egui::Context::default();
+    let initial = egui::RawInput { focused: true, ..Default::default() };
+    let mut output = ctx.run_ui(initial, |ui| app.ui(ui));
+    output.textures_delta.clear();
+    let reply = queue_assistant_key(&mut app, &sender);
+    let mut raw = egui::RawInput { focused: true, ..Default::default() };
+    app.raw_input_hook(&ctx, &mut raw);
+    assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let mut output = ctx.run_ui(raw, |ui| app.ui(ui));
+    output.textures_delta.clear();
+    app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+    assert_eq!(app.session.tool_id(), "paintbrush", "the key reached the app");
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_assistant_input_does_not_execute_after_timeout() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let cancel = craft_ai_native::Cancellation::new();
+    let (mut request, reply) = ControlRequest::new("ui.key", json!({"key": "B", "text": "B"}));
+    request.assistant_window = app.assistant.window;
+    request.assistant_epoch = Some(app.assistant.epoch);
+    request.assistant_views_generation = Some(app.assistant.views_generation);
+    request.assistant_cancel = Some(cancel.clone());
+    sender.send(request).unwrap();
+    app.drain_control(&egui::Context::default());
+    cancel.cancel();
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut raw);
+    assert!(raw.events.is_empty());
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+}
+
+#[test]
+fn assistant_key_is_not_reported_successful_when_app_ui_did_not_run() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    let reply = queue_assistant_key(&mut app, &sender);
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&ctx, &mut raw);
+    let mut output = ctx.run_ui(raw, |_ui| {});
+    output.textures_delta.clear();
+    app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+    let result = reply.try_recv().unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("could not be confirmed"));
+}
+
+#[test]
+fn an_earlier_ui_pass_does_not_acknowledge_new_assistant_input() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(receiver);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.assistant.enabled = true;
+    crate::assistant::set_open(&mut app, true);
+    app.injected_settled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = queue_assistant_key(&mut app, &sender);
+    let mut raw = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut raw);
+    assert!(!raw.events.is_empty());
+    assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 }

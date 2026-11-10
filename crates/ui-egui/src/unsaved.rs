@@ -43,6 +43,10 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about the next modified document,
 /// or finish once none is left.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if then == "quit" && app.assistant.enabled && !crate::assistant::restart_safe(app) {
+        return Err("Finish or save the assistant's draft and stop active work before quitting.".into());
+    }
     refuse_while_picking(app)?;
     finish_pending(app);
     if let Some(i) = app.session.documents().iter().position(|d| d.is_dirty()) {

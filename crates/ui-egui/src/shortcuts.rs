@@ -189,7 +189,7 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // numbers are per viewport), and remembers every key taken this host iteration: an
     // interleaved root/auxiliary pass cannot make an earlier frame look new again.
     let frame = (crate::graphics::context_tag(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr_for(ctx.viewport_id()));
-    if !crate::take_frame_once(&mut app.shortcuts_frames, frame) {
+    if crate::assistant::owns_keyboard(app) || !crate::take_frame_once(&mut app.shortcuts_frames, frame) {
         return;
     }
     ctx.input(|i| crate::shortcut_editor::note_backtick_text(&i.events));

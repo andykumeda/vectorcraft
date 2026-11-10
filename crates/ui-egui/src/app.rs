@@ -56,6 +56,7 @@ impl VectorcraftApp {
         let views = session.documents().iter().map(View::of).collect();
         let view_uids = session.documents().iter().map(|d| d.uid).collect();
         let known = session.documents().iter().map(|d| d.uid).collect();
+        let (assistant_control_tx, assistant_control_rx) = std::sync::mpsc::channel();
         Self {
             session,
             ui: UiState::default(),
@@ -106,6 +107,9 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
+            assistant: crate::assistant::Assistant::default(),
+            assistant_control_tx,
+            assistant_control_rx,
             control_rx: None,
             deferred_control: None,
             synthetic_dropped_before: 0,
@@ -180,6 +184,11 @@ impl VectorcraftApp {
             synthetic_injected: false,
             injected_events: vec![],
             injected_generation: InputGeneration::default(),
+            assistant_input_guard: None,
+            assistant_input_reply: None,
+            assistant_input_handled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant_input_cancel: None,
             injected_settle_hook: false,
             injected_settled: Default::default(),
             geometry_epoch: 0,
@@ -353,6 +362,9 @@ impl VectorcraftApp {
             if self.file_sheet_open() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.status(picks::busy());
+            } else if !crate::assistant::can_close(self) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status("Finish or save the assistant's draft and stop active work before quitting.");
             } else if unsaved::any_dirty(self) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if let Err(e) = unsaved::close_all(self, "quit") {
@@ -376,6 +388,7 @@ impl VectorcraftApp {
         // system title bar this is where the document name lives, as the in-app mark is hidden.
         crate::chrome::sync_window_title(self, ctx);
         crate::chrome::sync_fullscreen(self, ctx);
+        crate::assistant::poll(self, ctx);
         self.drain_control(ctx);
         self.answer_pointer_replies(ctx);
         // An egui `PasteImage` with a rich system clipboard: run the paste command now, once. It
@@ -503,6 +516,9 @@ impl VectorcraftApp {
                 self.ui_setup(&ctx);
                 self.handle_input_once(&ctx);
                 self.ui_frame(ui);
+                if self.fonts_ready && self.synthetic_frame && self.assistant_input_guard.is_some() && ctx.viewport_id() == egui::ViewportId::ROOT {
+                    self.assistant_input_handled = true;
+                }
             })
         }) {
             self.picks.recover();
@@ -571,6 +587,11 @@ impl VectorcraftApp {
             toolbar::show_custom(self, ui.ctx());
         }
         panels::library_panel::tidy(self);
+        if self.assistant.enabled && self.assistant.open {
+            egui::Panel::right("shared_assistant").resizable(true).default_size(340.0).show(ui, |ui| {
+                crate::assistant::show(self, ui);
+            });
+        }
         // The canvas and the panels: one docking layout. Tab hides the panels but not the canvas.
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.pasteboard)).show(ui, |ui| panel_docking::show(self, ui));
         crate::doc_windows::show(self, &ctx);

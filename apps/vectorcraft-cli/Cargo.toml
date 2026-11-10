@@ -20,7 +20,7 @@ vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
 vectorcraft-format = { workspace = true }
 vectorcraft-geom = { workspace = true }
 vectorcraft-svg = { workspace = true }
-vectorcraft-mcp = { workspace = true }
+vectorcraft-mcp = { workspace = true, features = ["bundled-fonts"] }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 serde_json = { workspace = true }

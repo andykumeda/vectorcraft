@@ -31,6 +31,8 @@ struct OtherView {
 /// The views of the open documents beyond the one each document shows.
 #[derive(Default)]
 pub struct Views {
+    /// Invalidates assistant bindings when a numbered view can be reused or renumbered.
+    pub(crate) generation: u64,
     others: Vec<OtherView>,
     /// By document uid: the number of the view in [`VectorcraftApp::views`] (1 when absent).
     shown: HashMap<u64, u32>,
@@ -175,6 +177,7 @@ pub(crate) fn new_window(app: &mut VectorcraftApp) -> Result<Value, String> {
     let (Some(u), Some(view)) = (uid(app, i), app.views.get(i).copied()) else { return Err("no document open".into()) };
     let number = numbers(app, i).last().copied().unwrap_or(n) + 1;
     let floats = super::floats(app, (i, n));
+    app.canvas.windows.views.generation = app.canvas.windows.views.generation.saturating_add(1);
     app.canvas.windows.views.others.push(OtherView { uid: u, number, view });
     show_window(app, (i, number));
     if floats {
@@ -197,6 +200,7 @@ pub(crate) fn close_window(app: &mut VectorcraftApp, (i, n): Win) -> Result<Valu
     if !nums.contains(&n) {
         return Err("no such document".into());
     }
+    app.canvas.windows.views.generation = app.canvas.windows.views.generation.saturating_add(1);
     let was_current = current(app) == Some((i, n));
     // The document's next view in the tab strip takes the closing one's place.
     let next = nums.iter().copied().find(|m| *m > n).or(nums.iter().copied().rfind(|m| *m != n));

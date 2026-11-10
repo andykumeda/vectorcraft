@@ -107,6 +107,12 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<ControlResponse>,
+    /// Assistant requests stay bound to the document view that authorized them.
+    pub(crate) assistant_window: Option<Option<(u64, u32)>>,
+    pub(crate) assistant_epoch: Option<u64>,
+    pub(crate) assistant_views_generation: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) assistant_cancel: Option<craft_ai_native::Cancellation>,
     state: Arc<AtomicU8>,
     /// Its place in the order requests were made ([`ControlRequest::next_seq`]).
     seq: u64,
@@ -137,7 +143,21 @@ impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, std::sync::mpsc::Receiver<ControlResponse>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
-        (Self { method: method.into(), params, reply: tx, state: Arc::new(AtomicU8::new(QUEUED)), seq }, rx)
+        (
+            Self {
+                method: method.into(),
+                params,
+                reply: tx,
+                assistant_window: None,
+                assistant_epoch: None,
+                assistant_views_generation: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                assistant_cancel: None,
+                state: Arc::new(AtomicU8::new(QUEUED)),
+                seq,
+            },
+            rx,
+        )
     }
 
     /// The sequence number the next request made gets: every request made so far is before it.
@@ -315,6 +335,9 @@ fn modifiers(p: &Value) -> egui::Modifiers {
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let p = &req.params;
     let s = |k: &str| p.get(k).and_then(Value::as_str);
+    if let Some(result) = crate::assistant::command(app, &req.method, p) {
+        return wrap(result);
+    }
     match req.method.as_str() {
         "engine.execute" | "ui.menu.invoke" | "command" => {
             let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };

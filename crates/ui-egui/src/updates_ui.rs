@@ -55,7 +55,7 @@ impl VectorcraftApp {
     /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_update_check(&mut self, on: bool) {
-        self.updates_rt.startup_check = on;
+        self.updates_rt.startup_check = on && !self.assistant.enabled;
     }
 
     /// Starts the install helper of an update that is ready, so it installs once the process has
@@ -63,11 +63,16 @@ impl VectorcraftApp {
     /// there, since the app is then never dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_pending_update(&mut self) {
-        self.updates_rt.updater.start_pending_update();
+        if !self.assistant.enabled {
+            self.updates_rt.updater.start_pending_update();
+        }
     }
 }
 
 pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if app.assistant.enabled {
+        return Err("Use ArtCraft Launcher to update this assistant-enabled app.".into());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.updates_rt.check_requested = true;
@@ -137,7 +142,8 @@ fn holds_keyboard(status: &Status, prompt_open: bool) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_to_close(app: &VectorcraftApp) -> bool {
     let session = &app.session;
-    !crate::unsaved::any_dirty(app)
+    !app.assistant.enabled
+        && !crate::unsaved::any_dirty(app)
         && app.background.jobs.is_empty()
         && !crate::opening::long_operation_busy(app)
         && app.ui.action_playing.is_none()

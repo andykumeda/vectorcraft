@@ -6,10 +6,17 @@ use crate::control;
 
 impl VectorcraftApp {
     pub(crate) fn drain_control(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.control_rx.take() else { return };
+        let rx = self.control_rx.take();
         let mut handled = 0;
         while handled < control::MAX_CONTROL_REQUESTS_PER_FRAME {
-            let Some(req) = self.deferred_control.take().or_else(|| rx.try_recv().ok()) else { break };
+            let Some(req) = self
+                .deferred_control
+                .take()
+                .or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok()))
+                .or_else(|| self.assistant_control_rx.try_recv().ok())
+            else {
+                break;
+            };
             // Synthetic input sent before this tool action was dropped (see
             // `discard_stale_injected_batch`): it would reach the tool without that input.
             let tool_action = matches!(req.method.as_str(), "ui.pointer" | "ui.tool.select");
@@ -23,6 +30,15 @@ impl VectorcraftApp {
                     }));
                 }
                 continue;
+            }
+            // Do not mix an assistant's bound synthetic sequence with another request's input.
+            if !req.given_up()
+                && (req.assistant_epoch.is_some() || self.assistant_input_guard.is_some())
+                && (!self.synthetic.is_empty() || self.synthetic_injected)
+            {
+                self.deferred_control = Some(req);
+                ctx.request_repaint();
+                break;
             }
             // `ui.pointer` and `ui.tool.select` act at once, while `ui.key` and other synthetic
             // input reach the tool in a later UI pass. Wait for that earlier input, so a key
@@ -39,12 +55,46 @@ impl VectorcraftApp {
                 continue;
             }
             handled += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            if req.assistant_cancel.as_ref().is_some_and(craft_ai_native::Cancellation::is_cancelled) {
+                let _ = req.reply.send(json!({"ok": false, "error": "assistant request was cancelled before execution"}));
+                continue;
+            }
+            if req.assistant_epoch.is_some_and(|epoch| epoch != self.assistant.epoch) {
+                let _ = req.reply.send(json!({"ok": false, "error": "the assistant panel was closed or reopened; the request was not run"}));
+                continue;
+            }
+            if req.assistant_views_generation.is_some_and(|generation| generation != self.canvas.windows.views.generation) {
+                let _ = req.reply.send(json!({"ok": false, "error": "the assistant's document views changed; close and reopen the panel"}));
+                continue;
+            }
+            if let Some(expected) = req.assistant_window {
+                let current = crate::doc_windows::current(self)
+                    .and_then(|(index, view)| self.session.documents().get(index).map(|document| (document.uid, view)));
+                if current != expected {
+                    let _ = req.reply.send(json!({"ok": false, "error": "the assistant's document window changed; start a new turn"}));
+                    continue;
+                }
+            }
             let reply = req.reply.clone();
+            let assistant_input_guard = match (req.assistant_window, req.assistant_epoch, req.assistant_views_generation) {
+                (Some(window), Some(epoch), Some(generation)) => Some((window, epoch, generation)),
+                _ => None,
+            };
+            let synthetic_before = self.synthetic.len();
             // Guarded per request: a panic must not drop the channel (taken out of `self` above).
             let roots = self.automation_roots.clone();
             self.ui.answering_control = true;
             let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| control::handle(self, ctx, &req)));
             self.ui.answering_control = false;
+            let guarded_input = self.synthetic.len() > synthetic_before && assistant_input_guard.is_some();
+            if guarded_input {
+                self.assistant_input_guard = assistant_input_guard;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.assistant_input_cancel = req.assistant_cancel.clone();
+                }
+            }
             let outcome = match answer {
                 Ok(outcome) => outcome,
                 Err(msg) => {
@@ -55,7 +105,19 @@ impl VectorcraftApp {
             };
             match outcome {
                 control::Outcome::Done(v) => {
-                    let _ = reply.send(v);
+                    if guarded_input && v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                        self.assistant_input_reply = Some((reply, v));
+                    } else {
+                        if guarded_input {
+                            self.synthetic.clear();
+                            self.assistant_input_guard = None;
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.assistant_input_cancel = None;
+                            }
+                        }
+                        let _ = reply.send(v);
+                    }
                 }
                 control::Outcome::Screenshot { path, data } => {
                     // Admit with the shared ceilings (4 requests, 128 MiB each, 256 MiB together)
@@ -121,7 +183,7 @@ impl VectorcraftApp {
             // Leave later requests on the channel and schedule another frame to serve them.
             ctx.request_repaint();
         }
-        self.control_rx = Some(rx);
+        self.control_rx = rx;
     }
 
     /// Sends the `ui.pointer` replies that wait for the tool's edit once their events have been

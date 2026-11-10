@@ -89,16 +89,74 @@ impl VectorcraftApp {
 
     /// The settled pass took the injected batch: allow the next step at the next host iteration.
     fn acknowledge_injected_batch(&mut self) {
+        if !self.synthetic_injected {
+            return;
+        }
+        if self.assistant_input_guard.is_some() && (!self.assistant_input_handled || self.assistant_input_is_stale()) {
+            self.synthetic.clear();
+            self.assistant_input_guard = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.assistant_input_cancel = None;
+            }
+            if let Some((reply, _)) = self.assistant_input_reply.take() {
+                let _ = reply.send(serde_json::json!({"ok": false, "error": "assistant input delivery could not be confirmed; inspect the current window before retrying"}));
+            }
+            self.synthetic_dropped_before = crate::control::ControlRequest::next_seq();
+        }
+        self.assistant_input_handled = false;
         self.synthetic_injected = false;
         self.injected_events.clear();
         self.synthetic_frame = false;
+        if self.synthetic.is_empty() {
+            self.assistant_input_guard = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.assistant_input_cancel = None;
+            }
+            if let Some((reply, result)) = self.assistant_input_reply.take() {
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn assistant_input_is_stale(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.assistant_input_cancel.as_ref().is_some_and(craft_ai_native::Cancellation::is_cancelled) {
+            return true;
+        }
+        self.assistant_input_guard.is_some_and(|(window, epoch, generation)| {
+            let current = crate::doc_windows::current(self).and_then(|(index, view)| self.session.documents().get(index).map(|doc| (doc.uid, view)));
+            current != window || self.assistant.epoch != epoch || self.canvas.windows.views.generation != generation
+        })
     }
 
     /// The document, dialog or focus changed before a UI pass took the batch: remove exactly the
     /// events we appended (they still live in eframe's pending raw input) so a forced hidden paint
     /// cannot replay stale clicks or text into the new state.
     fn discard_stale_injected_batch(&mut self, raw: &mut egui::RawInput) {
-        if !self.synthetic_injected || self.input_generation() == self.injected_generation {
+        let assistant_stale = self.assistant_input_is_stale();
+        if !self.synthetic_injected {
+            if assistant_stale {
+                self.synthetic.clear();
+                self.assistant_input_guard = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.assistant_input_cancel = None;
+                }
+                if let Some((reply, _)) = self.assistant_input_reply.take() {
+                    let _ = reply.send(
+                        serde_json::json!({"ok": false, "error": "assistant input was discarded because its document window, panel or cancellation changed; earlier steps may have completed, so inspect before retrying"}),
+                    );
+                }
+                if std::mem::take(&mut self.synthetic_modifiers) {
+                    raw.events.push(egui::Event::ModifiersChanged(self.host_modifiers));
+                }
+                self.synthetic_dropped_before = crate::control::ControlRequest::next_seq();
+            }
+            return;
+        }
+        if !assistant_stale && self.input_generation() == self.injected_generation {
             return;
         }
         let events = std::mem::take(&mut self.injected_events);
@@ -120,6 +178,19 @@ impl VectorcraftApp {
         }
         // The discarded batch may have carried the modifiers it set; the host's modifiers are
         // what the next real event has, so do not leave a synthetic latch behind.
+        if self.assistant_input_guard.is_some() {
+            self.synthetic.clear();
+            self.assistant_input_guard = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.assistant_input_cancel = None;
+            }
+            if let Some((reply, _)) = self.assistant_input_reply.take() {
+                let _ = reply.send(
+                    serde_json::json!({"ok": false, "error": "assistant input was discarded because its document window, panel, cancellation or focus changed; earlier steps may have completed, so inspect before retrying"}),
+                );
+            }
+        }
         self.synthetic_modifiers = false;
         self.synthetic_injected = false;
         self.synthetic_frame = false;
@@ -273,6 +344,7 @@ impl VectorcraftApp {
         // step read like real input.
         self.synthetic.drain(..n);
         self.injected_generation = self.input_generation();
+        self.assistant_input_handled = false;
         self.injected_events = batch.clone();
         self.synthetic_injected = true;
         self.synthetic_frame = true;
