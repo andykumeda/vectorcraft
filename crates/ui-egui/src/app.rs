@@ -588,7 +588,7 @@ impl VectorcraftApp {
         }
         panels::library_panel::tidy(self);
         if self.assistant.enabled && self.assistant.open {
-            egui::Panel::right("shared_assistant").resizable(true).default_size(340.0).show(ui, |ui| {
+            crate::assistant::panel().show(ui, |ui| {
                 crate::assistant::show(self, ui);
             });
         }

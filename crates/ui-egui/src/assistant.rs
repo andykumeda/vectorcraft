@@ -50,6 +50,11 @@ impl VectorcraftApp {
     }
 }
 
+/// Keep the helper surface wide enough for its header and composer, even before it paints.
+pub(crate) fn panel() -> egui::Panel {
+    egui::Panel::right("shared_assistant").resizable(true).min_size(280.0).default_size(340.0)
+}
+
 pub(crate) fn set_open(app: &mut VectorcraftApp, open: bool) {
     if open && !app.assistant.open {
         app.assistant.epoch = app.assistant.epoch.saturating_add(1);
@@ -177,6 +182,27 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    #[test]
+    fn assistant_panel_keeps_a_usable_width_when_content_is_initially_small() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+            |ui, rect: &mut Option<egui::Rect>| {
+                *rect = Some(
+                    panel()
+                        .show(ui, |ui| {
+                            ui.label("Loading");
+                        })
+                        .response
+                        .rect,
+                );
+            },
+            None,
+        );
+        h.run_steps(3);
+        let rect = h.state().expect("panel drawn");
+        assert!(rect.width() >= 280.0, "panel width {}", rect.width());
+        assert!(rect.right() <= 1200.0, "panel extends beyond the window: {rect:?}");
+    }
+
     #[test]
     fn closing_a_busy_assistant_preserves_the_panel() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());

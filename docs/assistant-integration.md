@@ -60,3 +60,15 @@ installation validation. VectorCraft and its CLI are not installed on either hos
 is registered. No user configuration, document or installed application was changed. Live
 helper handshake, model inference, document mutation/undo and two-device UI acceptance remain
 unverified. A launcher adapter prototype passes a synthetic test only; it is not installed.
+
+### Native panel width correction
+
+A staged 0.21.0 native smoke exposed a clipped assistant: the resizable panel settled at 167
+points, cutting off its header and composer. The host now enforces a 280-point minimum; a synthetic
+native run at 1200 × 800 showed the complete controls. The focused assistant suite passed 17 tests,
+including the panel-width regression; feature-enabled desktop Clippy passed. A synthetic SVG was
+opened, edited and undone without saving, the helper process started, and the panel opened and
+closed. A later guarded quit run exited normally; earlier quick quit attempts were inconclusive
+because the harness did not verify the panel-close result or pending save state. No live model
+inference or two-device acceptance was performed. The prior 12-gate CI result applies to the
+preceding integration commit; this small layout correction was separately checked as above.
