@@ -62,6 +62,8 @@
 	Scripts	Skripte
 	Check Script…	Provjeri skriptu…
 	Check Script	Provjeri skriptu
+	Some scripts were not listed	Neke skripte nisu navedene
+	The Scripts folder cannot be read	Folder Scripts se ne može pročitati
 	Other Script…	Druga skripta…
 	Document Setup…	Postavke dokumenta…
 	Switch Units	Promijeni jedinice
@@ -397,6 +399,7 @@
 	Smart Punctuation…	Pametna interpunkcija…
 	Create Outlines	Kreiraj obrise
 	Optical Margin Alignment	Optičko poravnanje margina
+	Dynamic Text	Dinamički tekst
 	Fill with Placeholder Text	Ispuni tekstom čuvara mjesta
 	Insert Inline Symbol	Umetni simbol u redu
 	Show Hidden Characters	Prikaži skrivene znakove
@@ -600,6 +603,8 @@
 	Hide Guides	Sakrij vodilice
 	Show Guides	Prikaži vodilice
 	Lock Guides	Zaključaj vodilice
+	Lock Guides by Default	Zaključaj vodilice po zadanom
+	Artboard Guides with Cmd/Ctrl + Ruler Drag	Vodilice radne ploče uz Cmd/Ctrl + povlačenje s ravnala
 	Unlock Guides	Otključaj vodilice
 	Make Guides	Napravi vodilice
 	Release Guides	Oslobodi vodilice
@@ -765,6 +770,20 @@
 	Other Library…	Druga biblioteka…
 	Graphic Style Libraries	Biblioteke grafičkih stilova
 	Shadows and Glows	Sjene i sjajevi
+	Game HUD	Igraći HUD
+	Health Fill	Zdravlje
+	Mana Glow	Mana
+	Damage Flash	Šteta
+	Quest Outline	Zadatak
+	Coin Shine	Novčić
+	Boss Alert	Bos
+	Status Effects	Statusni efekti
+	Poison Tint	Otrov
+	Freeze Edge	Zamrzavanje
+	Burn Aura	Izgaranje
+	Stun Pulse	Omamljenost
+	Stealth Fade	Nevidljivost
+	Shield Buff	Štit
 	Outlines and Rules	Obrisi i linije
 	Hand-Drawn	Ručno crtano
 	Gradient Finishes	Gradijentne završnice
@@ -845,6 +864,13 @@
 	Dock Panel	Usidri panel
 	Dock to Top	Usidri na vrh
 	Dock to Bottom	Usidri na dno
+	Control Bar Options	Opcije kontrolne trake
+	Tool Options	Opcije alata
+	Object Options	Opcije objekta
+	Image Options	Opcije slike
+	Vertical Alignment	Okomito poravnanje
+	Align and Distribute	Poravnanje i raspored
+	Document Options	Opcije dokumenta
 	Dock Control Bar	Usidri kontrolnu traku
 	Float Tool Group	Odvoji grupu alata
 	Services	Usluge
@@ -964,6 +990,7 @@ lighting	Light	Svjetlo
 	Color Picker…	Birač boja…
 	Coming soon — tracked in the parity plan	Uskoro — prati se u planu usklađenosti
 	Command Dialog	Dijalog naredbe
+	Command API Reference	Referenca API-ja naredbi
 	Copy Selected Style	Kopiraj odabrani stil
 	Corners…	Uglovi…
 	Define Perspective Grid…	Definiši mrežu perspektive…
@@ -1128,6 +1155,8 @@ lighting	Light	Svjetlo
 	Toolbar: Single/Double Column	Traka s alatima: jedna/dvije kolone
 	Toolbar: Add Tool	Traka s alatima: dodaj alat
 	Toolbar: Remove Tool	Traka s alatima: ukloni alat
+	Add Tool…	Dodaj alat…
+	Remove Tool	Ukloni alat
 	Toolbar: Reset	Traka s alatima: vrati na početno
 	Two Point Perspective Preset 1	Predložak perspektive s dvije tačke 1
 	Two Point Perspective Preset 2	Predložak perspektive s dvije tačke 2
@@ -1636,6 +1665,7 @@ digits	Malayalam	Malajalam
 	No gradient swatches	Nema gradijentnih uzoraka boja
 	Points: clicks add free points	Tačke: klikovi dodaju slobodne tačke
 	Radial Gradient	Radijalni gradijent
+	Conic Gradient	Konusni gradijent
 	Reset to White, Black	Vrati na bijelu, crnu
 	Reverse Gradient	Obrni gradijent
 	Save to Swatches	Sačuvaj u uzorke boja
@@ -2246,6 +2276,8 @@ digits	Malayalam	Malajalam
 	Green	Zelena
 	Shifts the tints of global and spot colors; other colors stay.	Pomjera nijanse globalnih i spot boja; ostale boje ostaju.
 	Tint	Preliv
+	Fill Tint	Preliv ispune
+	Stroke Tint	Preliv poteza
 	Color Guide Options	Opcije vodiča za boje
 	Less	Manje
 	Steps:	Koraci:
@@ -2531,15 +2563,12 @@ digits	Malayalam	Malajalam
 	Selected Swatches	Odabrani uzorci boja
 	Advanced Options	Napredne opcije
 	Background Contents	Sadržaj pozadine
-	Background Contents:	Sadržaj pozadine:
 	BLANK DOCUMENT PRESETS	PREDLOŠCI PRAZNIH DOKUMENATA
 	Bleed	Napust
 	Change to Right-to-Left Layout	Prebaci na raspored s desna nalijevo
 	Columns:	Kolone:
-	Create Document	Kreiraj dokument
 	Documents you create appear here.	Dokumenti koje kreirate pojavljuju se ovdje.
 	More Settings	Više postavki
-	New from Template	Novo iz predloška
 	Number of Artboards:	Broj radnih ploča:
 	Orientation:	Orijentacija:
 	PRESET DETAILS	DETALJI PREDLOŠKA
@@ -2550,7 +2579,6 @@ digits	Malayalam	Malajalam
 	RECENT	NEDAVNO
 	RECENT (1)	NEDAVNO (1)
 	SAVED	SAČUVANO
-	Templates…	Predlošci…
 	Transparent (Default)	Prozirno (zadano)
 	Save for Office Documents	Sačuvaj za Office dokumente
 	Transparent Background	Prozirna pozadina
@@ -2617,6 +2645,7 @@ digits	Malayalam	Malajalam
 	File Dimensions	Dimenzije datoteke
 	Transforms	Transformacije
 	Background Color:	Boja pozadine:
+	Guide Label:	Oznaka vodilica:
 	Show Center Mark	Prikaži oznaku centra
 	Show Cross Hairs	Prikaži končanicu
 	Show Video Safe Areas	Prikaži sigurne oblasti za video
@@ -2860,6 +2889,7 @@ antiAlias	Sharp	Oštro
 	General › Thumbnails	Općenito › Sličice
 	Grayscale images	Slike u nijansama sive
 	Include non-printing layers	Uključi slojeve koji se ne štampaju
+	Write pages longer than 200 in at full size in points	Upiši stranice duže od 200 in u punoj veličini, u tačkama
 	Left:	Lijevo:
 	Mark as trapped	Označi kao zarobljeno
 	Marks and Bleeds	Oznake i napusti
@@ -3486,6 +3516,7 @@ theme	Appearance	Izgled
 	Arrange by Row	Rasporedi po redu
 	Arrange by Column	Rasporedi po koloni
 	Save Preset	Sačuvaj predložak
+	Save Document Preset	Sačuvaj predložak dokumenta
 	Screen (72 ppi)	Ekran (72 ppi)
 	Social Square Post 1080×1080	Kvadratna objava za društvene mreže 1080×1080
 	Distribute	Rasporedi ravnomjerno
@@ -3706,6 +3737,12 @@ theme	Appearance	Izgled
 	Real-time Drawing and Editing	Crtanje i uređivanje u stvarnom vremenu
 	Render Threads (-1 = Automatic)	Niti iscrtavanja (-1 = automatski)
 	Reset Preferences	Vrati postavke na početne
+	Export Preferences…	Izvezi postavke…
+	Import Preferences…	Uvezi postavke…
+	Save the applied preferences to a JSON file	Sačuvaj primijenjene postavke u JSON datoteku
+	Apply the preferences in a file Export Preferences saved	Primijeni postavke iz datoteke sačuvane naredbom Izvezi postavke
+	Export Preferences	Izvezi postavke
+	Import Preferences	Uvezi postavke
 	Search Preferences	Pretraga postavki
 	No settings found	Nema pronađenih postavki
 	Scale Corners	Skaliraj uglove
@@ -4085,6 +4122,8 @@ font-technology	Variable	Varijabilni
 	Preferences	Postavke
 	Previous	Prethodno
 	Restore every preference to its default (applied on OK)	Vrati svaku postavku na zadanu vrijednost (primjenjuje se na U redu)
+	Reset all preferences to their defaults?	Vratiti sve postavke na zadane vrijednosti?
+	The defaults are applied when you click OK in Preferences. Cancel there keeps your current preferences.	Zadane vrijednosti primjenjuju se kada kliknete U redu u Postavkama. Otkaži tamo zadržava vaše trenutne postavke.
 	Smaller ↔ Larger	Manje ↔ veće
 	Smart Guides (View → Smart Guides)	Pametne vodilice (Prikaz → Pametne vodilice)
 	Couldn't save recovery data: {e}	Nije moguće sačuvati podatke za oporavak: {e}
@@ -4320,6 +4359,16 @@ imageTrace	Outline	Obris
 @msg	Combine Slices: the slices have no bounds	Kombinuj isječke: isječci nemaju granice
 @msg	Convert to Artboards: selection has no area	Pretvori u radne ploče: odabir nema površinu
 @msg	Convert to Shape: no rectangles or ellipses selected	Pretvori u oblik: nisu odabrani pravougaonici ni elipse
+	Run	Pokreni
+	Run Script	Pokreni skriptu
+	Stop Script	Zaustavi skriptu
+	Show External Script Warning	Prikaži upozorenje za vanjske skripte
+	A Script Is Running	Skripta se izvršava
+	Script Alert	Upozorenje skripte
+	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Skripta može mijenjati otvorene dokumente i pisati datoteke putem naredbi koje pokreće. Pokrećite samo skripte kojima vjerujete.
+	Do not show this warning again	Ne prikazuj više ovo upozorenje
+	Stop the script and undo what it did? Then quit again.	Zaustaviti skriptu i poništiti ono što je uradila? Zatim ponovo izađite.
+	This script has added a great many objects. Continue, or stop it and undo what it did?	Ova skripta je dodala veoma mnogo objekata. Nastaviti, ili je zaustaviti i poništiti ono što je uradila?
 @msg	Copied the script report	Izvještaj skripte kopiran
 @msg	Corners edits the corners of a path	Uglovi uređuje uglove putanje
 @msg	Couldn't copy to the system clipboard: {e}	Nije moguće kopirati u sistemski međuspremnik: {e}
@@ -4396,6 +4445,8 @@ imageTrace	Outline	Obris
 @msg	`groupColors` must be an array	`groupColors` mora biti niz
 @msg	`library` is a library id or name (see {list})	`library` je ID ili naziv biblioteke (vidi {list})
 @msg	`mode` applies to freeform gradients	`mode` se primjenjuje na gradijente slobodnog oblika
+@msg	a negative `aspect` applies to conic gradients	negativan `aspect` se primjenjuje na konusne gradijente
+@msg	`focal` applies to radial gradients	`focal` se primjenjuje na radijalne gradijente
 @msg	`preserve` must be an object	`preserve` mora biti objekat
 @msg	`globalAdjust` must be an object	`globalAdjust` mora biti objekat
 @msg	`sampleSize` must be 1, 3 or 5	`sampleSize` mora biti 1, 3 ili 5
@@ -4884,12 +4935,26 @@ imageTrace	Outline	Obris
 @msg	unknown format	nepoznat format
 @msg	unknown format `{f}` (Save writes {_1})	nepoznat format `{f}` (Sačuvaj zapisuje {_1})
 @msg	unknown freeform mode `{m}` (points, lines)	nepoznat način slobodnog oblika `{m}` (points, lines)
-@msg	unknown gradient kind `{k}` (linear, radial, freeform)	nepoznata vrsta gradijenta `{k}` (linear, radial, freeform)
+@msg	unknown gradient kind `{k}` (linear, radial, conic, freeform)	nepoznata vrsta gradijenta `{k}` (linear, radial, conic, freeform)
 @msg	unknown highlight `{h}`	nepoznato isticanje `{h}`
 @msg	unknown option `{path}.{k}`	nepoznata opcija `{path}.{k}`
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	nepoznati pretisci `{o}` (preserve, simulate ili discard)
 @msg	unknown panel `{raw}`	nepoznat panel `{raw}`
 @msg	unknown preference `{key}`	nepoznata postavka `{key}`
+@msg	Preferences imported.	Postavke su uvezene.
+@msg	not a preferences file: {e}	nije datoteka postavki: {e}
+@msg	not a preferences file: no JSON object	nije datoteka postavki: nema JSON objekta
+@msg	not a preferences file (format `{format}`)	nije datoteka postavki (format `{format}`)
+@msg	not a preferences file: no `format`	nije datoteka postavki: nema `format`
+@msg	not a preferences file: no `version`	nije datoteka postavki: nema `version`
+@msg	not a preferences file: no `prefs`	nije datoteka postavki: nema `prefs`
+@msg	the file was saved by a newer version of VectorCraft (version {v})	datoteku je sačuvala novija verzija programa VectorCraft (verzija {v})
+@msg	the file holds no preferences	datoteka ne sadrži postavke
+@msg	`{key}` names a folder, which preferences files leave out	`{key}` navodi folder, a datoteke postavki ne sadrže foldere
+@msg	the file is larger than 1 MB	datoteka je veća od 1 MB
+@msg	give `path` or `data`	navedite `path` ili `data`
+@msg	`{key}` must be an object	`{key}` mora biti objekat
+@msg	`prefs.import` runs on its own, not as a batch step	`prefs.import` se pokreće samostalno, ne kao korak paketa
 @msg	unknown preset (one of {_1})	nepoznat predložak (jedan od {_1})
 @msg	unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)	nepoznat predložak `{name}` (high, medium, low ili sačuvani: vidi flattener.presets.list)
 @msg	unknown preset `{name}` (see flattener.presets.list)	nepoznat predložak `{name}` (vidi flattener.presets.list)
@@ -5059,6 +5124,8 @@ imageTrace	Outline	Obris
 @msg	invalid object id {value}: expected a non-negative integer	nevažeći ID objekta {value}: očekuje se nenegativan cijeli broj
 @msg	`{key}` entry {index} is {value}, not a non-negative integer object id	stavka {index} u `{key}` je {value}, a ne ID objekta (nenegativan cijeli broj)
 @msg	no such object id {value}	nema objekta s ID-om {value}
+@msg	id {value} is a ruler guide, not an object	ID {value} je vodilica, a ne objekat
+@msg	a ruler guide goes only directly in a layer or sublayer	vodilica može biti samo direktno u sloju ili podsloju
 @msg	id {value} is a layer, not an object	id {value} je sloj, a ne objekat
 @msg	id {value} is a layer, not an object; move layers with layer.move	id {value} je sloj, a ne objekat; slojeve pomjerajte s layer.move
 @msg	automation filesystem access is not granted: read authority is absent: {path}	pristup datotečnom sistemu za automatizaciju nije odobren: nema ovlaštenja za čitanje: {path}
@@ -5088,7 +5155,13 @@ imageTrace	Outline	Obris
 @msg	the HEIC or HEIF file holds a kind of image that can't be read	datoteka HEIC ili HEIF sadrži vrstu slike koju nije moguće pročitati
 @msg	HEIC and HEIF images can't be opened in this build	HEIC i HEIF slike nije moguće otvoriti u ovoj verziji programa
 @msg	the PSD image is too large to read ({_1} × {_2} pixels)	PSD slika je prevelika za čitanje ({_1} × {_2} piksela)
-@msg	zipped 32-bit PSD image data with prediction can't be read	zipovani 32-bitni PSD podaci slike s predviđanjem ne mogu se pročitati
+@msg	zipped 1-bit PSD image data with prediction can't be read	zipovani 1-bitni PSD podaci slike s predviđanjem ne mogu se pročitati
+@msg	the PSD file's layer data uses an unknown compression ({m})	podaci slojeva PSD datoteke koriste nepoznatu kompresiju ({m})
+@msg	the PSD file's layer records are damaged	zapisi slojeva PSD datoteke su oštećeni
+@msg	the PSD file's layer groups are nested too deeply	grupe slojeva PSD datoteke su previše duboko ugniježđene
+@msg	a layer of the PSD file is too large to read	sloj PSD datoteke je prevelik za čitanje
+@msg	the PSD file's layers take more memory to read than allowed	slojevi PSD datoteke zahtijevaju više memorije za čitanje nego što je dozvoljeno
+@msg	the layers can't be read ({e}): the file opened as its merged image	slojevi se ne mogu pročitati ({e}): datoteka je otvorena kao spojena slika
 @msg	{depth}-bit PSD files in this colour mode can't be read	{depth}-bitne PSD datoteke u ovom načinu boja ne mogu se pročitati
 @msg	the PSD file is cut short	PSD datoteka je skraćena
 @msg	the PSD file's header is damaged	zaglavlje PSD datoteke je oštećeno
@@ -5430,6 +5503,7 @@ file-filter	Swatch libraries	Biblioteke uzoraka boja
 file-filter	Flattener presets	Predlošci spljoštavanja
 file-filter	PDF presets	PDF predlošci
 file-filter	Print presets	Predlošci štampanja
+file-filter	Preferences	Postavke
 file-filter	Export presets	Predlošci izvoza
 file-filter	SVG Compressed	Komprimirani SVG
 file-filter	PDF-compatible .ai	.ai kompatibilan s PDF-om
@@ -5489,7 +5563,8 @@ mark-style	Japanese	Japanski
 	Bevel both sides	Zakošenje s obje strane
 	Presets	Unaprijed postavljene vrijednosti
 @msg	An object takes one 3D effect. Edit the existing effect's options, or remove it first.	Objekat prima jedan 3D efekat. Uredite opcije postojećeg efekta ili ga prvo uklonite.
-@msg	{label} currently requires a path or compound path. Convert type, images and groups to paths first.	{label} trenutno zahtijeva putanju ili složenu putanju. Prvo pretvorite tekst, slike i grupe u putanje.
+@msg	{label} currently requires a path, compound path, type, group, blend or symbol instance. Expand other objects first.	{label} trenutno zahtijeva putanju, složenu putanju, tekst, grupu, stapanje ili instancu simbola. Prvo proširite ostale objekte.
+@msg	{label} can't build a solid from an image: trace it first with Object › Image Trace › Make.	{label} ne može napraviti tijelo od slike: prvo je pratite pomoću Objekat › Praćenje slike › Napravi.
 @msg	{label} requires a shape with at least two anchors	{label} zahtijeva oblik s najmanje dva sidra
 @msg	The shape is too complex for a 3D effect	Oblik je previše složen za 3D efekat
 @msg	The 3D surface is too complex; simplify the shape	3D površina je previše složena; pojednostavite oblik
@@ -5535,6 +5610,7 @@ mark-style	Japanese	Japanski
 	Preview (1 inch on the page)	Pregled (1 inč na stranici)
 	Set as Default	Postavi kao zadano
 	 out from a highlighted edge to place its dimension  |  	 od istaknute ivice da postavite njenu kotu  |  
+	 two points, then move and click to place an aligned, horizontal or vertical dimension  |  	 na dvije tačke, zatim pomjerite i kliknite da postavite poravnatu, horizontalnu ili vertikalnu kotu  |  
 	 cancels  |  Double-click the tool for options	 otkazuje  |  Dvostruki klik na alat za opcije
 	Angular	Ugaono
 	Away from the Line	Dalje od linije
@@ -5563,21 +5639,24 @@ mark-style	Japanese	Japanski
 @msg	Invalid drawing scale	Nevažeća skala crteža
 @msg	Invalid real scale	Nevažeća stvarna skala
 @msg	Measured anchor no longer exists	Izmjereno sidro više ne postoji
+@msg	Invalid measured point	Neispravna izmjerena tačka
 @msg	Measured segment no longer exists	Izmjereni segment više ne postoji
 @msg	Non-finite dimension	Nekonačna kota
+@msg	Only linear dimensions are horizontal or vertical	Samo linearne kote su horizontalne ili vertikalne
 @msg	Scale Text Attributes: selected type has no scale to bake	Skaliraj atribute teksta: odabrani tekst nema skalu za primjenu
 @msg	Scale must be drawing:real, for example 1:10	Skala mora biti crtež:stvarno, npr. 1:10
 @msg	Scale ratio must be between 1:1000000 and 1000000:1	Omjer skale mora biti između 1:1000000 i 1000000:1
 @msg	Second measured segment no longer exists	Drugi izmjereni segment više ne postoji
 @msg	Unknown dimension mode	Nepoznat način kote
 @msg	Unknown dimension option {k}	Nepoznata opcija kote {k}
+@msg	Unknown dimension orientation	Nepoznata orijentacija kote
 @msg	Unknown dimension style	Nepoznat stil kote
 @msg	Unknown unit	Nepoznata jedinica
 	Close the circular ends of open profiles. Partial sweeps keep their cut sides open.	Zatvori kružne krajeve otvorenih profila. Djelimična izvlačenja zadržavaju otvorene rezane strane.
 @msg	span must be "object" or "selection", got {v}	span mora biti "object" ili "selection", dobiveno {v}
 @msg	span: "selection" places a `gradient`, not a swatch	span: "selection" postavlja `gradient`, a ne uzorak boje
 @msg	span: "selection" places a gradient: give `gradient`	span: "selection" postavlja gradijent: navedite `gradient`
-@msg	span: "selection" places a linear or radial gradient, not a freeform one	span: "selection" postavlja linearni ili radijalni gradijent, a ne gradijent slobodnog oblika
+@msg	span: "selection" places a linear, radial or conic gradient, not a freeform one	span: "selection" postavlja linearni, radijalni ili konusni gradijent, a ne gradijent slobodnog oblika
 @msg	span: "selection" places the gradient itself: leave out `start` and `end` (they already place it in document coordinates)	span: "selection" postavlja sam gradijent: izostavite `start` i `end` (oni ga već postavljaju u koordinatama dokumenta)
 	Make Image Dynamic	Učini sliku dinamičkom
 	Import Data Sets…	Uvezi skupove podataka…
@@ -5809,6 +5888,7 @@ axis	Y Axis	Y osa
 	Show its progress, see Cancel and write log lines	Prikazati napredak, prepoznati otkazivanje i zapisivati redove dnevnika
 	Keep settings of its own	Čuvati vlastite postavke
 	Keep a cache of its own, which you can clear	Čuvati vlastitu predmemoriju koju možete očistiti
+	Run these commands on the document: {ids}	Izvršavati ove naredbe na dokumentu: {ids}
 	Clear Plug-in Cache	Očisti predmemoriju dodatka
 @msg	permission `{permission}` needs plug-in API level {PROGRESS_API}: give `api` {PROGRESS_API}	dozvola `{permission}` zahtijeva nivo API-ja dodataka {PROGRESS_API}: navedite `api` {PROGRESS_API}
 @msg	the module imports `env.{name}` with another type than the host's: it is {signature}	modul uvozi `env.{name}` s drugim tipom od domaćinovog: domaćinov tip je {signature}
@@ -5877,6 +5957,26 @@ axis	Y Axis	Y osa
 @msg	`artboards`: all or a range such as 1, 3-5, not {v}	`artboards`: all ili raspon poput 1, 3-5, a ne {v}
 	Add to Symbols	Dodaj u simbole
 	Basic Shapes	Osnovni oblici
+	Button	Dugme
+	Panel	Panel
+	UI Frames	UI okviri
+	Map Markers	Markeri mape
+	Pin	Pin
+	Flag	Zastava
+	Crosshair	Nišan
+	Checkpoint	Kontrolna tačka
+	Inventory Icons	Ikone inventara
+	Skill Icons	Ikone vještina
+	Attack	Napad
+	Defend	Odbrana
+	Heal	Iscjeljenje
+	Buff	Pojačanje
+	Ult	Ult
+	Sword	Mač
+	Shield	Štit
+	Potion	Napitak
+	Key	Ključ
+	Gem	Dragulj
 	Open Symbol Library	Otvori biblioteku simbola
 	Save Symbol Library	Sačuvaj biblioteku simbola
 	Save Symbol Library…	Sačuvaj biblioteku simbola…
@@ -5931,6 +6031,16 @@ axis	Y Axis	Y osa
 	User Brush Library 9	Korisnička biblioteka četkica 9
 	User Brush Library 10	Korisnička biblioteka četkica 10
 	Art Ribbons	Umjetničke trake
+	Zigzag	Cik-cak
+	Burst Ray	Zraka udara
+	Dash Trail	Isprekidani trag
+	Speed Line	Linija brzine
+	Game Trails	Tragovi igre
+	Energy Beams	Energetski snopovi
+	Laser Bolt	Laserski metak
+	Plasma Arc	Plazma luk
+	Charge Wave	Talas naboja
+	Spark Trail	Trag iskri
 	Calligraphic Nibs	Kaligrafski vrhovi
 	Pattern Borders	Ivice od uzoraka
 	Scatter Shapes	Raspršeni oblici
@@ -5949,6 +6059,8 @@ axis	Y Axis	Y osa
 	Live preview	Pregled uživo
 	Point Text	Tačkasti tekst
 	Area Text	Tekst u oblasti
+# Transform panel menu › Measure Type by Glyph Bounds.
+	Measure Type by Glyph Bounds	Mjeri tekst po granicama glifa
 	Show Snap to Glyph Options	Prikaži opcije prianjanja uz glif
 	Hide Snap to Glyph Options	Sakrij opcije prianjanja uz glif
 	Snap to Glyph Options	Opcije prianjanja uz glif
@@ -6341,7 +6453,7 @@ shape	Open	Otvoren
 	Reset Symbol Instance	Vrati instancu simbola na početno
 @msg	type must be static or dynamic, not {v}	type mora biti static ili dynamic, a ne {v}
 @msg	`{name}` is a static symbol: set its Symbol Type to Dynamic first	`{name}` je statički simbol: prvo postavite vrstu simbola na Dinamički
-@msg	Only the solid color fill and stroke of a path, compound path or type selected in a symbol instance can change	Putanji, složenoj putanji ili tekstu odabranom u instanci simbola mogu se mijenjati samo pune boje ispune i poteza
+@msg	Only the fill, stroke, opacity and blend of a path, compound path or type selected in a symbol instance can change	Putanji, složenoj putanji ili tekstu odabranom u instanci simbola mogu se mijenjati samo ispuna, potez, neprozirnost i mješanje
 @msg	path must be a list of child indices	path mora biti lista indeksa podređenih objekata
 @msg	no object at path {shown} in the symbol's art	nema objekta na putanji {shown} u grafici simbola
 @msg	give fill, stroke, opacity and/or blend	navedite fill, stroke, opacity i/ili blend
@@ -6477,5 +6589,33 @@ shape	Open	Otvoren
 
 # Align to Pixel Grid
 	Align to Pixel Grid	Poravnaj s mrežom piksela
+	Not Aligned to Pixel Grid	Nije poravnato s mrežom piksela
 @msg	side is left or right, not `{s}`	side je left ili right, a ne `{s}`
 	Assistant	Asistent
+	Edit Custom Dictionary	Uredi prilagođeni rječnik
+	Entry:	Unos:
+# Script Console
+	Script Console	Konzola skripti
+	Clear Script Console	Očisti konzolu skripti
+	Copy Script Console	Kopiraj konzolu skripti
+	Copy All	Kopiraj sve
+	Copy Selected	Kopiraj odabrano
+	Finished	Završeno
+	Ended with an error	Završeno s greškom
+	Out of fuel	Dostignuto ograničenje instrukcija
+	Ended at a host limit	Završeno na ograničenju hosta
+	Ended at a limit	Završeno na ograničenju
+	Stopped	Zaustavljeno
+	Ended by an internal fault	Završeno zbog interne greške
+	time unavailable	vrijeme nije dostupno
+	{ms} ms	{ms} ms
+	{time}, {calls}	{time}, {calls}
+	slowest: {commands}	najsporije: {commands}
+	{dropped}, {cut}	{dropped}, {cut}
+@plural	{n} host call|{n} host calls	{n} poziv hosta|{n} poziva hosta|{n} poziva hosta
+@plural	{n} earlier line dropped|{n} earlier lines dropped	{n} raniji red uklonjen|{n} ranija reda uklonjena|{n} ranijih redova uklonjeno
+@plural	{n} line cut|{n} lines cut	{n} red skraćen|{n} reda skraćena|{n} redova skraćeno
+
+# Deferred plug-in effects
+	Refresh Deferred Effects	Osvježi odgođene efekte
+	Deferred Effects	Odgođeni efekti

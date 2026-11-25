@@ -20,6 +20,8 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 
 [dependencies]
+# Keep the installed assistant widget while core UI tracks the official release.
+craft-assistant-ui = { package = "craft-ui", git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3", features = ["serde"] }
 craft-ui = { workspace = true }
 craft-keymap = { workspace = true, features = ["egui"] }
 vectorcraft-geom = { workspace = true }

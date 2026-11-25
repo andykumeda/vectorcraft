@@ -76,6 +76,7 @@ impl VectorcraftApp {
         if let Some(result) = crate::assistant::command(self, id, &params) {
             return result;
         }
+        let touch_workspace = self.session.prefs.touch_workspace;
         // A file dialog it shows off the UI thread runs it again with the path picked.
         let result = if self.picks.is_entry_free() {
             let entry = picks::Entry::Command(id.to_string(), params.clone());
@@ -83,6 +84,9 @@ impl VectorcraftApp {
         } else {
             self.run_now(id, params)
         };
+        if id == "prefs.import" && result.is_ok() {
+            crate::prefs_dialog::imported(self, touch_workspace);
+        }
         placing::settle_swatch_paste(self);
         result
     }
@@ -108,6 +112,30 @@ impl VectorcraftApp {
         }
     }
 
+    /// Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
+    /// Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
+    /// panel act on the active artboard, the view's, which the app adds to command `id`'s `params` as
+    /// `artboard`. A batch passes it on to those steps. While the Artboard tool has several artboards
+    /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
+    /// document without artboards they get neither.
+    fn add_active_artboard(&self, id: &str, params: &mut Value) {
+        let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
+        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
+            && params.get("artboard").is_none()
+            && !(paste && params.get("artboards").is_some())
+            && self.view().is_some()
+            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !paste)
+            && let Some(p) = params.as_object_mut()
+        {
+            let picked = panels::artboards::picked(self, n);
+            if paste && picked.len() > 1 {
+                p.insert("artboards".into(), serde_json::json!(picked));
+            } else {
+                p.insert("artboard".into(), serde_json::json!(panels::artboards::selected(self, n)));
+            }
+        }
+    }
+
     /// [`Self::run`] it, inside what asks for file dialogs.
     fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
         crate::state::sync_zoom_stops_display_print_size(self.session.prefs.display_print_size);
@@ -128,18 +156,7 @@ impl VectorcraftApp {
             return r;
         }
         let mut params = params;
-        // Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
-        // Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
-        // panel act on the active artboard, the view's, which the app passes as `artboard`. A batch passes
-        // it on to those steps.
-        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
-            && params.get("artboard").is_none()
-            && self.view().is_some()
-            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len())
-            && let Some(p) = params.as_object_mut()
-        {
-            p.insert("artboard".into(), serde_json::json!(panels::artboards::selected(self, n)));
-        }
+        self.add_active_artboard(id, &mut params);
         // Edit Symbol from the Symbols panel in a document without artboards centers the symbol's
         // art in the view, whose center the app passes as `viewCenter`, to a batch's symbol.edit
         // steps too.
@@ -406,6 +423,10 @@ impl VectorcraftApp {
         let switched = if fresh { self.session.select_tool(id, v) } else { self.session.switch_tool(id, v) };
         if let Err(e) = switched {
             self.ui.status = e.to_string();
+        }
+        if before != self.session.tool_id() {
+            // A control gesture cannot resume after another tool has owned the pointer.
+            self.control_rotate_press = None;
         }
         // A newly chosen Artboard tool starts on the active artboard (the view's).
         if before != "artboard"

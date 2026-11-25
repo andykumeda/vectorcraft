@@ -72,3 +72,32 @@ closed. A later guarded quit run exited normally; earlier quick quit attempts we
 because the harness did not verify the panel-close result or pending save state. No live model
 inference or two-device acceptance was performed. The prior 12-gate CI result applies to the
 preceding integration commit; this small layout correction was separately checked as above.
+
+## AI5: v0.24.1 source reconciliation (2026-11-25)
+
+This isolated candidate starts at the installed native build stamp
+`92f54ec232883c2848e7a8c79cc8dc1c6e5c0854`, whose official base is v0.23.0
+(`5d0e892e2419f63bc0ea3c743ddff2e81e15fd3a`), and merges official v0.24.1
+(`f4922aa7ac99a4f6d56fc68a83a44945207ec610`). It retains the installed assistant
+integration and minimum-width fix. The later large-document summary candidate
+`4661b275ae4f585c789673701a259f3ecff31732` is intentionally not included: it is not
+part of the installed build's provenance.
+
+Core `craft-ui` uses the release's official `bb8320f5` revision. Only assistant
+widget imports use the `craft-assistant-ui` alias for the existing fork revision
+`476bd7ebd087aa057e04e41543994ee5fd1a3bb3`; the assistant controller/native family
+retains that same pin. This avoids substituting the old fork's core UI for newer
+upstream APIs. Both share the application's patched egui 0.37 dependency.
+The command merge preserves assistant dispatch and the new touch-workspace state.
+All 27 translated catalogs preserve the official release content byte-for-byte,
+with exactly one retained Assistant translation each.
+
+Static verification: workspace formatting check passed; the diff against the
+official tag has no whitespace errors; installed host adapter, guarded dispatcher
+and packager contents are unchanged. The broader merge diff includes upstream
+trailing whitespace in dimension-help translations, which was not rewritten.
+Full Cargo metadata resolution and an offline locked assistant-feature metadata
+check passed. Only three official `bb8320f5` UI dependency entries were added by
+resolution; no unrelated registry upgrades were requested. Feature-enabled
+compilation, focused tests and native acceptance remain separate qualification steps. No installed application, managed
+configuration, helper settings or user document was changed. No source was pushed.

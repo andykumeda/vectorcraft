@@ -8,7 +8,7 @@ use craft_ai_core::assistant::{RuntimeConfig, Target};
 use craft_assistant::controller::{Controller, Request};
 use craft_assistant::host_proxy::{Event, Proxy};
 use craft_assistant::protocol::StartTurn;
-use craft_ui::assistant::Action;
+use craft_assistant_ui::assistant::Action;
 use serde_json::json;
 
 use super::host::{self, AppBackend, ForwardHost, Guard, Pending};

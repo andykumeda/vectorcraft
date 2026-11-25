@@ -90,10 +90,11 @@ pub(crate) fn edit_part(s: &mut Session, id: NodeId, path: &[u32], label: &str, 
     })
 }
 
-/// The refusal of anything but a solid color fill or stroke change while an object of a symbol
-/// instance's art is selected ([`selected_part`]), and of selecting any other object of the art.
+/// The refusal of a change that is not the fill, stroke, opacity or blend of a path, compound path
+/// or type while an object of a symbol instance's art is selected ([`selected_part`]), and of
+/// selecting any other object of the art.
 pub(crate) fn part_only() -> EngineError {
-    EngineError::Other("Only the solid color fill and stroke of a path, compound path or type selected in a symbol instance can change".into())
+    EngineError::Other("Only the fill, stroke, opacity and blend of a path, compound path or type selected in a symbol instance can change".into())
 }
 
 pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<Value> {
@@ -136,7 +137,7 @@ fn path_param(p: &Value, art: &Node, cmd: &str) -> Result<Vec<u32>> {
 /// stroke has a Convert to Shape or Outline Object effect.
 fn paint_refusal(n: &Node, key: &str, cmd: &str) -> Option<EngineError> {
     Some(match &n.kind {
-        NodeKind::Path { guide: true, .. } => bad(cmd, format!("{key} cannot be set on a guide")),
+        NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => bad(cmd, format!("{key} cannot be set on a guide")),
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Group { .. } | NodeKind::Layer { .. } => return None,
         NodeKind::Image(_) => {
             let effects = if key == "fill" { n.appearance.fill().map(|f| &f.effects) } else { n.appearance.stroke().map(|s| &s.effects) };

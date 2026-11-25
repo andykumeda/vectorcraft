@@ -1,6 +1,6 @@
 //! Shared assistant panel and its opt-in live-tool bridge.
 use crate::VectorcraftApp;
-use craft_ui::assistant::State;
+use craft_assistant_ui::assistant::State;
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,10 +161,10 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "give a nonempty text prompt".to_string())
-                .and_then(|text| remote::action(app, craft_ui::assistant::Action::Send(text.to_owned())))
+                .and_then(|text| remote::action(app, craft_assistant_ui::assistant::Action::Send(text.to_owned())))
                 .map(|()| json!({"accepted": true})),
             "ui.assistant.status" => Ok(json!({"open": app.assistant.open, "busy": app.assistant.widget.busy, "error": app.assistant.widget.error})),
-            "ui.assistant.stop" => remote::action(app, craft_ui::assistant::Action::Stop).map(|()| json!({"accepted": true})),
+            "ui.assistant.stop" => remote::action(app, craft_assistant_ui::assistant::Action::Stop).map(|()| json!({"accepted": true})),
             "ui.assistant.updateCheck" | "ui.assistant.updateInstall" | "ui.assistant.updateStatus" | "ui.assistant.reloadComponent" => {
                 remote::service_command(app, id)
             }
