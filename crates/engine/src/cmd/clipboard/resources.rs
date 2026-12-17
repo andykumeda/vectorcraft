@@ -1,8 +1,9 @@
 //! The document resources copied objects use, and adding them to the document they're pasted into.
 //!
 //! Objects refer to resources by name (image blobs, symbols, patterns, swatches, character and
-//! paragraph styles, brushes) and to graphic styles by id. Copy follows those references, also
-//! through the symbols, patterns, styles and brush art it finds, and keeps what they lead to.
+//! paragraph styles, brushes, graph designs) and to graphic styles by id. Copy follows those
+//! references, also through the symbols, patterns, styles, brush art and graph design art it finds,
+//! and keeps what they lead to.
 //!
 //! Pasting matches each resource by name: an identical one in the document is used, a missing one
 //! is added, and a different one of the same name is added under a free name, which the pasted
@@ -13,19 +14,22 @@
 //! the document's Spot Colors option says. Pasting back into the document the objects came from
 //! uses its resources as they are now.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, GraphicStyle, Node, NodeKind, PatternDef, Symbol, SymbolExportType, SymbolNineSlice,
-    SymbolRegistration, TextStyleDef,
+    Appearance, AppearanceItem, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
+    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
+use super::super::typecmd::refresh_bounds;
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, bad, unique_name};
@@ -42,6 +46,7 @@ enum Res {
     ParaStyle,
     Brush,
     GraphicStyle,
+    GraphDesign,
 }
 
 impl Res {
@@ -55,6 +60,7 @@ impl Res {
             Res::ParaStyle => "paraStyle",
             Res::Brush => "brush",
             Res::GraphicStyle => "graphicStyle",
+            Res::GraphDesign => "graphDesign",
         }
     }
 }
@@ -62,6 +68,7 @@ impl Res {
 /// A reference from art to a resource.
 enum Ref<'a> {
     Name(Res, &'a str),
+    ImagePlates(&'a str, &'a vectorcraft_doc::LinkInfo),
     /// A colour linked to a swatch, at a tint.
     Swatch(&'a str, f32),
     /// A link to the graphic style with this id.
@@ -86,6 +93,10 @@ fn paint_refs(p: &Paint, f: Visit) {
 }
 
 fn appearance_refs(a: &Appearance, f: Visit) {
+    // The graphics mapped onto the faces of its 3D effects name symbols.
+    for s in vectorcraft_render::effects::appearance_graphic_symbols(a) {
+        f(Ref::Name(Res::Symbol, &s));
+    }
     for it in &a.items {
         paint_refs(it.paint(), f);
         if let AppearanceItem::Stroke(l) = it
@@ -119,8 +130,30 @@ fn node_refs(n: &Node, f: Visit) {
         if let Some(mask) = &m.extras().mask {
             node_refs(&mask.art, f);
         }
+        // A color-masked image's masked pixels go with it.
+        if let Some(cm) = Document::color_mask_of(m) {
+            f(Ref::Name(Res::Image, &cm.key));
+        }
+        // A graph keeps paints and style names for its series and labels, which a redraw gives them.
+        if let Some(g) = m.extras().graph.as_deref() {
+            vectorcraft_doc::swatches::graph_paints(m).for_each(|p| paint_refs(p, f));
+            let l = &g.label_styles;
+            for s in [&l.values, &l.categories, &l.legend].into_iter().flatten().filter_map(|st| st.style_name.as_ref()) {
+                f(Ref::Name(Res::CharStyle, s));
+            }
+            for s in [&l.values_para, &l.categories_para, &l.legend_para].into_iter().flatten().filter_map(|pa| pa.style_name.as_ref()) {
+                f(Ref::Name(Res::ParaStyle, s));
+            }
+            // The designs its series draw their markers, columns or bars with.
+            for d in g.series_markers.iter().flatten().chain(g.series_columns.iter().flatten().map(|c| &c.design)) {
+                f(Ref::Name(Res::GraphDesign, d));
+            }
+        }
         match &m.kind {
             NodeKind::Text(t) => {
+                if let Some(ap) = &t.type_path_paint {
+                    appearance_refs(ap, f);
+                }
                 for r in &t.runs {
                     paint_refs(&r.style.fill, f);
                     paint_refs(&r.style.stroke, f);
@@ -131,10 +164,20 @@ fn node_refs(n: &Node, f: Visit) {
                 for s in t.para_styles().filter_map(|pa| pa.style_name.as_ref()) {
                     f(Ref::Name(Res::ParaStyle, s));
                 }
+                // The fonts its file carried travel with it, as images do.
+                for ff in t.file_fonts.iter().flat_map(|ff| &ff.fonts) {
+                    f(Ref::Name(Res::Image, &ff.key));
+                }
             }
-            NodeKind::Image(im) => f(Ref::Name(Res::Image, &im.key)),
+            NodeKind::Image(im) => {
+                f(Ref::Name(Res::Image, &im.key));
+                if let Some(link) = &im.link {
+                    f(Ref::ImagePlates(&im.key, link));
+                }
+            }
             NodeKind::PlacedDocument(pl) => f(Ref::Name(Res::Image, &pl.key)),
             NodeKind::SymbolInstance { symbol, .. } => f(Ref::Name(Res::Symbol, symbol)),
+            NodeKind::Mesh(m) => m.points.iter().for_each(|p| paint_refs(&p.paint(), f)),
             _ => {}
         }
     });
@@ -159,6 +202,11 @@ fn appearance_filters(a: &Appearance, out: &mut BTreeSet<(String, String)>) {
 fn node_filters(n: &Node, out: &mut BTreeSet<(String, String)>) {
     n.walk(&mut |m| {
         appearance_filters(&m.appearance, out);
+        if let NodeKind::Text(t) = &m.kind
+            && let Some(ap) = &t.type_path_paint
+        {
+            appearance_filters(ap, out);
+        }
         if let Some(mask) = &m.extras().mask {
             node_filters(&mask.art, out);
         }
@@ -176,6 +224,11 @@ fn appearance_filter_names(a: &Appearance, out: &mut BTreeSet<String>) {
 fn node_filter_names(n: &Node, out: &mut BTreeSet<String>) {
     n.walk(&mut |m| {
         appearance_filter_names(&m.appearance, out);
+        if let NodeKind::Text(t) = &m.kind
+            && let Some(ap) = &t.type_path_paint
+        {
+            appearance_filter_names(ap, out);
+        }
         if let Some(mask) = &m.extras().mask {
             node_filter_names(&mask.art, out);
         }
@@ -189,6 +242,7 @@ fn is_base(w: &Swatch) -> bool {
 
 /// The definitions references lead to: a document's, or the clipboard's own.
 struct Defs<'a> {
+    images: &'a BTreeMap<String, vectorcraft_doc::ImageBlob>,
     swatches: Vec<&'a Swatch>,
     symbols: &'a [Symbol],
     patterns: &'a [PatternDef],
@@ -196,6 +250,7 @@ struct Defs<'a> {
     char_styles: &'a [TextStyleDef],
     para_styles: &'a [TextStyleDef],
     brushes: Brushes<'a>,
+    graph_designs: &'a [GraphDesign],
     /// Where each name is defined, built the first time a kind is followed.
     index: DefIndex,
 }
@@ -215,6 +270,7 @@ struct DefIndex {
     char_styles: OnceCell<NameIndex>,
     para_styles: OnceCell<NameIndex>,
     brushes: OnceCell<NameIndex>,
+    graph_designs: OnceCell<NameIndex>,
 }
 
 /// The items of `list` named `name`, in order, `index` holding their positions (built from
@@ -251,6 +307,7 @@ impl<'a> Defs<'a> {
     /// `d`'s definitions; `brushes` holds its brush library once a brush is used.
     fn of(d: &'a Document, brushes: &'a OnceCell<Vec<Brush>>) -> Self {
         Self {
+            images: &d.images,
             swatches: d.swatches_iter().collect(),
             symbols: &d.symbols,
             patterns: &d.patterns,
@@ -258,6 +315,7 @@ impl<'a> Defs<'a> {
             char_styles: &d.char_styles,
             para_styles: &d.para_styles,
             brushes: Brushes::Lazy(d, brushes),
+            graph_designs: &d.graph_designs,
             index: DefIndex::default(),
         }
     }
@@ -275,10 +333,14 @@ enum Source<'a> {
 #[derive(Default)]
 pub(super) struct Used {
     names: BTreeMap<Res, BTreeSet<String>>,
+    image_plates: BTreeSet<String>,
+    mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
     /// The tints (below 100 %) of the swatches used: (swatch, tint).
     tints: Vec<(String, f32)>,
     styles: BTreeSet<u32>,
 }
+
+type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
 
 impl Used {
     fn of<'a>(defs: &Defs<'a>, nodes: impl IntoIterator<Item = &'a Node>) -> Self {
@@ -338,6 +400,14 @@ impl Used {
                 }
                 (Res::Swatch, name)
             }
+            Ref::ImagePlates(key, link) => {
+                self.mapped_images.entry(key.to_string()).or_default().insert((link.plate_names.clone(), link.absent_plates.clone()));
+                for name in link.plate_names.values() {
+                    self.image_plates.insert(name.clone());
+                    self.note(defs, Ref::Name(Res::Swatch, name), todo);
+                }
+                return;
+            }
             Ref::Name(res, name) => (res, name),
         };
         let set = self.names.entry(res).or_default();
@@ -347,6 +417,13 @@ impl Used {
         set.insert(name.to_string());
         let ix = &defs.index;
         match res {
+            Res::Image => {
+                if let Some(blob) = defs.images.get(name) {
+                    for (ink, _) in blob.spot_plates() {
+                        self.note(defs, Ref::Name(Res::Swatch, &ink), todo);
+                    }
+                }
+            }
             // A tint swatch's base, a gradient swatch's linked stops.
             Res::Swatch => todo.extend(named(&ix.swatches, &defs.swatches, |w| &w.name, name).map(|w| Source::Paint(&w.paint))),
             Res::Symbol => todo.extend(named(&ix.symbols, defs.symbols, |s| &s.name, name).map(|s| Source::Node(&s.art))),
@@ -355,6 +432,7 @@ impl Used {
             Res::ParaStyle => todo.extend(named(&ix.para_styles, defs.para_styles, |s| &s.name, name).map(|s| Source::Attrs(&s.attrs))),
             // A scatter or art brush's art, a pattern brush's tiles.
             Res::Brush => todo.extend(named(&ix.brushes, defs.brushes.get(), |b| &b.name, name).flat_map(|b| b.art().into_iter().map(Source::Node))),
+            Res::GraphDesign => todo.extend(named(&ix.graph_designs, defs.graph_designs, |g| &g.name, name).map(|g| Source::Node(&g.art))),
             _ => {}
         }
     }
@@ -385,9 +463,9 @@ pub struct ArtResources {
 /// The resources `art` uses in `doc`, through the definitions they lead to as Copy follows them
 /// ([`Used`]): images, symbols, patterns (tile type, overlap and spacing too), swatches (linked
 /// colours, tints, gradient swatches; colour groups' included), character and paragraph styles,
-/// brushes and graphic styles, and the document's Spot Colors option. Art and image bytes count
+/// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
-/// the definitions it leads to, and never reads an image's bytes.
+/// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
     use std::hash::{Hash, Hasher};
     let library = OnceCell::new();
@@ -430,6 +508,7 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
                 Res::CharStyle => doc.char_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
                 Res::ParaStyle => doc.para_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
                 Res::Brush => defs.brushes.get().iter().filter(|b| b.name == *name).for_each(|b| saved(&mut h, b)),
+                Res::GraphDesign => doc.graph_designs.iter().filter(|g| g.name == *name).for_each(|g| node(&mut h, &mut kept.0, &g.art)),
                 // Swatches below (tints count too); graphic styles go by id.
                 Res::Swatch | Res::GraphicStyle => {}
             }
@@ -498,11 +577,52 @@ fn copy_of(base: &str, name: &str) -> bool {
     name == base || name.strip_prefix(base).and_then(|r| r.strip_prefix(' ')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The `i`th numbered copy of a Kinsoku Shori set's name `base` ("name 2"), within
+/// [`KINSOKU_NAME_MAX`]: when it would be too long, the number takes the place of the name's last
+/// characters, and spaces left at the end of what remains are dropped.
+fn numbered_kinsoku_name(base: &str, i: usize) -> String {
+    let number = format!(" {i}");
+    let head: String = base.chars().take(KINSOKU_NAME_MAX.saturating_sub(number.chars().count())).collect();
+    format!("{}{number}", head.trim_end())
+}
+
+/// [`unique_name`] for a pasted Kinsoku Shori set among `sets` (a document's custom sets, any
+/// case), with names that fit [`KINSOKU_NAME_MAX`] ([`numbered_kinsoku_name`]).
+fn unique_kinsoku_name(base: &str, sets: &[KinsokuSet]) -> String {
+    let taken = |n: &str| KinsokuSet::named(sets, n).is_some();
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| numbered_kinsoku_name(base, i)).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+}
+
+/// Is `name` (any case) the Kinsoku Shori set name `base` or a numbered copy of it, as
+/// [`unique_kinsoku_name`] names one?
+fn kinsoku_copy_of(base: &str, name: &str) -> bool {
+    KinsokuSet::same_name(base, name)
+        || name.rsplit_once(' ').is_some_and(|(_, n)| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<usize>().is_ok_and(|i| i >= 2 && KinsokuSet::same_name(&numbered_kinsoku_name(base, i), name))
+        })
+}
+
 /// The document's own resource for pasted resource `name`, among the document's `names`: the
 /// one of that name when `same` holds for it (or, pasting back into the source document, at all),
 /// else a numbered copy of it (added by an earlier paste) that is the same. `None`: add it.
 fn existing<'a>(name: &str, names: impl IntoIterator<Item = &'a str>, same_doc: bool, same: impl Fn(&str) -> bool) -> Option<Placed> {
-    let mut found: Vec<&str> = names.into_iter().filter(|n| copy_of(name, n)).collect();
+    existing_matching(name, names, same_doc, same, |n| copy_of(name, n))
+}
+
+/// Resource lookup with the caller's rule for numbered copies.
+fn existing_matching<'a>(
+    name: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    same_doc: bool,
+    same: impl Fn(&str) -> bool,
+    copy: impl Fn(&str) -> bool,
+) -> Option<Placed> {
+    let mut found: Vec<&str> = names.into_iter().filter(|n| copy(n)).collect();
     // The name itself first.
     found.sort_by_key(|n| *n != name);
     if same_doc && found.first() == Some(&name) {
@@ -543,6 +663,9 @@ pub(crate) enum SwatchChoice {
 pub(crate) struct SwatchChoices {
     all: SwatchChoice,
     by_name: BTreeMap<String, SwatchChoice>,
+    /// Names a swatch or pattern that comes in under a numbered name skips, each with the swatch
+    /// it is reserved for, which still comes in under it when the document does not use it.
+    reserved: Arc<BTreeMap<String, Swatch>>,
 }
 
 impl SwatchChoices {
@@ -554,11 +677,22 @@ impl SwatchChoices {
         };
         match p.get("swatchConflict") {
             None | Some(Value::Null) => Ok(Self::default()),
-            Some(Value::Object(m)) => {
-                Ok(Self { all: SwatchChoice::Merge, by_name: m.iter().map(|(k, v)| Ok((k.clone(), one(v)?))).collect::<Result<_>>()? })
-            }
-            Some(v) => Ok(Self { all: one(v)?, by_name: BTreeMap::new() }),
+            Some(Value::Object(m)) => Ok(Self {
+                all: SwatchChoice::Merge,
+                by_name: m.iter().map(|(k, v)| Ok((k.clone(), one(v)?))).collect::<Result<_>>()?,
+                reserved: Arc::default(),
+            }),
+            Some(v) => Ok(Self { all: one(v)?, ..Self::default() }),
         }
+    }
+    /// Add for every conflict: each pasted swatch whose name the document gives another color
+    /// comes in renamed.
+    pub(crate) fn add_all() -> Self {
+        Self { all: SwatchChoice::Add, ..Self::default() }
+    }
+    /// These choices, with numbered names skipping the names of `names` ([`SwatchChoices::reserved`]).
+    pub(crate) fn reserving(self, names: &Arc<BTreeMap<String, Swatch>>) -> Self {
+        Self { reserved: Arc::clone(names), ..self }
     }
     fn of(&self, name: &str) -> SwatchChoice {
         self.by_name.get(name).copied().unwrap_or(self.all)
@@ -569,6 +703,7 @@ impl SwatchChoices {
 #[derive(Clone, Debug, Default)]
 struct Relink {
     renames: BTreeMap<Res, BTreeMap<String, String>>,
+    plate_names: BTreeMap<String, BTreeMap<String, String>>,
     /// An SVG filter effect's `(name, xml)` on the clipboard → its `(name, xml)` in the document
     /// ([`Clipboard::filter_links`]).
     filters: BTreeMap<(String, String), (String, String)>,
@@ -576,9 +711,30 @@ struct Relink {
     styles: BTreeMap<u32, u32>,
     /// Swatch (its name in the document) → the colour linked colours show at 100 %.
     colors: BTreeMap<String, Color>,
+    /// A custom Kinsoku set the pasted paragraphs and paragraph styles hold → the document's set
+    /// they take, or none (Hard) when the document has no room for it ([`Clipboard::import_kinsoku_sets`]).
+    kinsoku: HashMap<KinsokuSet, Option<Arc<KinsokuSet>>>,
+    /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
+    keep_styles: bool,
 }
 
 impl Relink {
+    fn image_plate_names(&self, key: &str, names: &mut BTreeMap<String, String>, absent: &BTreeSet<String>) {
+        let mut existing = BTreeSet::new();
+        for (from, name) in names.iter_mut() {
+            if !absent.contains(from) {
+                existing.insert(name.clone());
+            }
+            self.name(Res::Swatch, name);
+        }
+        for (from, to) in self.plate_names.get(key).into_iter().flatten() {
+            if !existing.contains(from) {
+                names.insert(from.clone(), to.clone());
+            }
+        }
+        names.retain(|from, to| from != to);
+    }
+
     fn name(&self, r: Res, s: &mut String) {
         if let Some(n) = self.renames.get(&r).and_then(|m| m.get(s.as_str())) {
             *s = n.clone();
@@ -620,6 +776,25 @@ impl Relink {
                 }
             }
         }
+        // A 3D effect's mapped graphics and Map Art maps follow their symbols' names in the
+        // document. Each name is looked up once, so renames that chain (A to B, B to C) do not
+        // apply twice.
+        let items = a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
+        for e in a.effects.iter_mut().chain(items) {
+            let key = if vectorcraft_render::effects::takes_graphics(&e.id) {
+                vectorcraft_render::effects::GRAPHICS
+            } else if vectorcraft_render::effects::takes_map_art(&e.id) {
+                vectorcraft_render::effects::MAP_ART
+            } else {
+                continue;
+            };
+            let list = e.params.get_mut(key).and_then(Value::as_array_mut);
+            for g in list.into_iter().flatten() {
+                if let Some(Value::String(s)) = g.get_mut("symbol") {
+                    self.name(Res::Symbol, s);
+                }
+            }
+        }
         for it in &mut a.items {
             self.paint(it.paint_mut());
             if let AppearanceItem::Stroke(l) = it
@@ -630,6 +805,17 @@ impl Relink {
         }
     }
     fn attrs(&self, a: &mut Map<String, Value>) {
+        if let Some(to) =
+            a.get("kinsoku_set").and_then(|v| serde_json::from_value::<KinsokuSet>(v.clone()).ok()).and_then(|set| self.kinsoku.get(&set))
+        {
+            match to {
+                Some(set) => a.insert("kinsoku_set".into(), json!(set)),
+                None => {
+                    a.insert("kinsoku".into(), json!(Kinsoku::Hard));
+                    a.insert("kinsoku_set".into(), Value::Null)
+                }
+            };
+        }
         for k in STYLE_PAINTS {
             let Some(before) = style_paint(a, k) else { continue };
             let mut p = before.clone();
@@ -641,15 +827,56 @@ impl Relink {
             }
         }
     }
-    /// Relink a node tree (the mirror of [`node_refs`]).
+    /// Relink a node tree (the mirror of [`node_refs`]). A pie's legend labels in wedges that now show a color of the
+    /// other darkness take the contrast a redraw sets there.
     fn node(&self, n: &mut Node) {
+        let shades = crate::cmd::graph::wedge_shades(n);
+        self.links(n);
+        crate::cmd::graph::follow_wedge_shades(n, &shades);
+    }
+    /// [`Self::node`] without the legend labels' contrast.
+    fn links(&self, n: &mut Node) {
         self.appearance(&mut n.appearance);
-        n.extras_mut().graphic_style = n.extras().graphic_style.and_then(|id| self.styles.get(&id).copied());
+        if !self.keep_styles {
+            n.extras_mut().graphic_style = n.extras().graphic_style.and_then(|id| self.styles.get(&id).copied());
+        }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            self.node(Arc::make_mut(&mut m.art));
+            self.links(Arc::make_mut(&mut m.art));
+        }
+        if let Some(cm) = n.extras_if_any().and_then(|e| e.color_mask.as_deref_mut()) {
+            self.name(Res::Image, &mut cm.key);
+            self.name(Res::Image, &mut cm.from);
+        }
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            for s in &mut g.series_paints {
+                s.fill.iter_mut().chain(s.stroke.iter_mut()).for_each(|p| self.paint(p));
+            }
+            let l = &mut g.label_styles;
+            for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
+                self.paint(&mut st.fill);
+                self.paint(&mut st.stroke);
+                if let Some(s) = &mut st.style_name {
+                    self.name(Res::CharStyle, s);
+                }
+            }
+            for pa in [&mut l.values_para, &mut l.categories_para, &mut l.legend_para].into_iter().flatten() {
+                if let Some(s) = &mut pa.style_name {
+                    self.name(Res::ParaStyle, s);
+                }
+                // A graph draws its labels again from the paragraph attributes it keeps for them.
+                if let Some(to) = pa.kinsoku_set.as_deref().and_then(|set| self.kinsoku.get(set)) {
+                    pa.kinsoku_set = to.clone();
+                }
+            }
+            for r in [&mut l.values_rows, &mut l.categories_rows, &mut l.legend_rows, &mut l.axis_rows, &mut l.ring_rows].into_iter().flatten() {
+                r.paint.fill.iter_mut().chain(r.paint.stroke.iter_mut()).for_each(|p| self.paint(p));
+            }
         }
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(ap) = &mut t.type_path_paint {
+                    self.appearance(ap);
+                }
                 for r in &mut t.runs {
                     self.paint(&mut r.style.fill);
                     self.paint(&mut r.style.stroke);
@@ -657,21 +884,53 @@ impl Relink {
                         self.name(Res::CharStyle, s);
                     }
                 }
+                // Lines break anew when a paragraph's set takes other characters or Hard.
+                let mut relaid = false;
                 for pa in t.para_styles_mut() {
                     if let Some(s) = &mut pa.style_name {
                         self.name(Res::ParaStyle, s);
                     }
+                    if let Some(set) = pa.kinsoku_set.as_deref()
+                        && let Some(to) = self.kinsoku.get(set)
+                    {
+                        relaid |= to.as_deref().is_none_or(|to| kinsoku_chars(to) != kinsoku_chars(set));
+                        pa.kinsoku_set = to.clone();
+                    }
+                }
+                if relaid {
+                    refresh_bounds(t);
+                }
+                if let Some(fonts) = &mut t.file_fonts {
+                    fonts.map_keys(|key| self.name(Res::Image, key));
                 }
             }
-            NodeKind::Image(im) => self.name(Res::Image, &mut im.key),
+            NodeKind::Image(im) => {
+                if let Some(link) = im.link.as_mut() {
+                    self.image_plate_names(&im.key, &mut link.plate_names, &link.absent_plates);
+                    link.absent_plates.retain(|from| link.plate_names.contains_key(from));
+                }
+                self.name(Res::Image, &mut im.key);
+            }
             NodeKind::PlacedDocument(pl) => self.name(Res::Image, &mut pl.key),
             NodeKind::SymbolInstance { symbol, .. } => self.name(Res::Symbol, symbol),
+            NodeKind::Mesh(m) => {
+                for q in m.points.iter_mut().filter(|q| q.swatch.is_some()) {
+                    let mut p = q.paint();
+                    self.paint(&mut p);
+                    q.set_paint(&p);
+                }
+            }
             _ => {}
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.node(Arc::make_mut(c));
+            self.links(Arc::make_mut(c));
         }
     }
+}
+
+/// The characters and sequences of Kinsoku set `s`, without its name.
+fn kinsoku_chars(s: &KinsokuSet) -> (&[char], &[char], &[char], &[String]) {
+    (&s.cannot_start, &s.cannot_end, &s.hanging, &s.inseparable)
 }
 
 /// Is `ours` (a document definition's art) the art of `theirs` (a pasted one's) once that is
@@ -686,6 +945,22 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     ours.len() == theirs.len() && ours.iter().zip(theirs).all(|(a, b)| relinked(&unlinked, a) == relinked(r, b))
 }
 
+/// `n` with the ids of its objects, those of opacity-mask art included, all 0: art drawn again
+/// compares equal to art drawn the same way, whatever ids each drawing gave it.
+fn without_ids(n: &Node) -> Node {
+    let mut n = n.clone();
+    n.id = vectorcraft_doc::NodeId(0);
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        mask.art = Arc::new(without_ids(&mask.art));
+    }
+    if let Some(children) = n.children_mut() {
+        for c in children.iter_mut() {
+            *c = Arc::new(without_ids(c));
+        }
+    }
+    n
+}
+
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
 /// `r`? Graphic style links don't count, as in [`same_art`].
 fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
@@ -695,15 +970,6 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
         b
     };
     relinked(&Relink::default(), ours) == relinked(r, theirs)
-}
-
-/// Does brush `b`'s art show symbols or patterns?
-fn shows_definitions(b: &Brush) -> bool {
-    let mut found = false;
-    for a in b.art() {
-        node_refs(a, &mut |r| found |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern, _)));
-    }
-    found
 }
 
 /// A symbol's Symbol Options, which its document keeps by symbol name: copied with the symbol and
@@ -716,30 +982,34 @@ pub struct SymbolOptions {
     pub export_type: SymbolExportType,
     /// 9-slice guides (`None`: 9-slice scaling off).
     pub nine_slice: Option<SymbolNineSlice>,
+    /// Align to Pixel Grid.
+    pub pixel_aligned: bool,
 }
 
 impl SymbolOptions {
     /// The options `d` keeps for symbol `name`.
-    fn of(d: &Document, name: &str) -> Self {
+    pub(in crate::cmd) fn of(d: &Document, name: &str) -> Self {
         Self {
             size: stored_natural_size(d, name),
             registration: d.symbol_registration(name),
             export_type: d.symbol_export_type(name),
             nine_slice: d.symbol_nine_slice(name),
+            pixel_aligned: d.symbol_pixel_aligned(name),
         }
     }
 
     /// Make them the options of `d`'s symbol `name`.
-    fn give(&self, d: &mut Document, name: &str) {
+    pub(in crate::cmd) fn give(&self, d: &mut Document, name: &str) {
         set_natural_size(d, name, self.size);
         d.set_symbol_registration(name, self.registration);
         d.set_symbol_export_type(name, self.export_type);
         d.set_symbol_nine_slice(name, self.nine_slice);
+        d.set_symbol_pixel_aligned(name, self.pixel_aligned);
     }
 }
 
 /// A character or paragraph style, symbol (with the Symbol Options copied with it), pattern or
-/// brush (placed with the others only when they are placed in use order) to place
+/// brush to place
 /// ([`Clipboard::import_used`]).
 #[derive(Clone, Copy)]
 enum Def<'c> {
@@ -973,6 +1243,22 @@ pub(crate) struct Imported {
     /// `{kind, from, to}` for every resource the pasted objects now know under another name: added
     /// renamed, or a copy added renamed by an earlier paste.
     pub renamed: Vec<Value>,
+    /// File-font resources refused while binding pasted type.
+    pub warnings: Vec<String>,
+    /// The graph designs the pasted graphs draw with that the document has under the same name
+    /// and that would draw them otherwise than the art they were pasted with: the document keeps
+    /// its own, and the pasted graphs are drawn again with it.
+    pub kept_designs: BTreeSet<String>,
+    /// The names of the symbols added to the document, whose art may hold graphs that draw with
+    /// [`Self::kept_designs`].
+    pub added_symbols: BTreeSet<String>,
+    /// The names of the graph designs added to the document.
+    pub added_designs: BTreeSet<String>,
+    /// The global and spot colors that took the document's color (merged).
+    merged_swatches: BTreeSet<String>,
+    /// Whether a name [`SwatchChoices::reserving`] reserves changed the name a swatch or pattern
+    /// came in under.
+    pub reserved_named: bool,
 }
 
 impl Imported {
@@ -985,10 +1271,16 @@ impl Imported {
             self.relink.renames.entry(r).or_default().insert(from.to_string(), to.clone());
         }
     }
-    /// Point a pasted copy at the document's resources.
-    pub(crate) fn apply(&self, n: &mut Node) {
+    /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
+    /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.
+    pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         if self.relinks {
             self.relink.node(n);
+        }
+        for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
+            if !self.warnings.contains(&note) {
+                self.warnings.push(note);
+            }
         }
     }
 }
@@ -1025,14 +1317,26 @@ impl Clipboard {
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
             brushes,
+            graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
+            set_densities: src.set_densities_of(&nodes),
+            units: src.units,
             nodes,
             ..Default::default()
         }
     }
 
-    /// The resources the objects use now (Paste without Formatting leaves text styles behind).
-    pub(super) fn used(&self) -> Used {
-        let defs = Defs {
+    /// The resources the objects use now (Paste without Formatting leaves text styles behind),
+    /// pasted into `d`: the art of a graph design `d` has under the same name is not followed, as
+    /// `d` keeps its own design.
+    pub(super) fn used(&self, d: &Document) -> Used {
+        let designs: Vec<GraphDesign> = self.graph_designs.iter().filter(|g| !d.graph_designs.iter().any(|x| x.name == g.name)).cloned().collect();
+        Used::of(&self.defs(&designs), &self.nodes)
+    }
+
+    /// The clipboard's definitions, with graph designs `designs`.
+    fn defs<'a>(&'a self, designs: &'a [GraphDesign]) -> Defs<'a> {
+        Defs {
+            images: &self.images,
             swatches: self.swatches.iter().collect(),
             symbols: &self.symbols,
             patterns: &self.patterns,
@@ -1040,9 +1344,9 @@ impl Clipboard {
             char_styles: &self.char_styles,
             para_styles: &self.para_styles,
             brushes: Brushes::Ready(&self.brushes),
+            graph_designs: designs,
             index: DefIndex::default(),
-        };
-        Used::of(&defs, &self.nodes)
+        }
     }
 
     /// The used global and spot colours whose name `d` gives another one: (pasted, document).
@@ -1055,49 +1359,87 @@ impl Clipboard {
     }
 
     /// Add the resources the objects use to `d` (inside the paste's undo step) and work out how
-    /// pasted copies relink to them. An error, with `d` unchanged, when a pasted SVG filter finds no
-    /// free name ([`Self::filter_links`]).
+    /// pasted copies relink to them. Each style, symbol, pattern and brush is placed after those it
+    /// uses, as [`import_text_styles`] places them, so that a style that paints with a pattern added
+    /// under a free name ("Dots 2") is compared and added with that name. An error, with `d`
+    /// unchanged, when a pasted SVG filter finds no free name ([`Self::filter_links`]).
+    /// `same_doc`: `d` is the document the objects were copied from. With colors converted for the
+    /// paste ([`Self::colors_converted`]), its color-bearing resources are compared as another
+    /// document's are, while its image blobs are still the document's own under their keys.
     pub(crate) fn import_into(&self, d: &mut Document, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
-        self.import_used(d, &self.used(), choices, same_doc, false)
+        let used = self.used(d);
+        self.import_used_with_images(d, &used, choices, same_doc && !self.colors_converted, same_doc)
     }
 
-    /// [`Self::import_into`] for the resources `used` names. The character and paragraph styles
-    /// come before the symbols and patterns, whose art may set type in them; with `in_use_order`,
-    /// each style, symbol, pattern and brush comes after the styles, symbols, patterns and brushes it uses
-    /// ([`use_order`]), so that it is compared and relinked with their names here, and each loop
-    /// of definitions that use each other is matched on its own ([`loop_groups`]).
-    fn import_used(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool, in_use_order: bool) -> Result<Imported> {
+    /// Give the objects' colors linked to a global or spot swatch whose conflict with `d`
+    /// `choices` merge the color that swatch has in `d`, as pasting into `d` gives them (Paste
+    /// without Formatting sets its pie legend labels' contrast from the wedge colors before it
+    /// pastes). Nothing changes for the document the objects came from (`same_doc`).
+    pub(crate) fn show_merged_colors(&mut self, d: &Document, choices: &SwatchChoices, same_doc: bool) {
+        if same_doc {
+            return;
+        }
+        let used = self.used(d);
+        let colors: BTreeMap<String, Color> = self
+            .conflicts(d, &used)
+            .into_iter()
+            .filter(|(w, _)| choices.of(&w.name) == SwatchChoice::Merge)
+            .filter_map(|(w, _)| d.global_color(&w.name).map(|c| (w.name.clone(), c)))
+            .collect();
+        if colors.is_empty() {
+            return;
+        }
+        let relink = Relink { colors, keep_styles: true, ..Default::default() };
+        for n in &mut self.nodes {
+            relink.node(n);
+        }
+    }
+
+    /// [`Self::import_into`] for the resources `used` names. Each style, symbol, pattern and brush
+    /// comes after the styles, symbols, patterns and brushes it uses ([`use_order`]), so that it is
+    /// compared and relinked with their names here, and each loop of definitions that use each
+    /// other is matched on its own ([`loop_groups`]). Pasted back into its own document
+    /// (`same_doc`), each definition of a loop is the document's of its name.
+    fn import_used(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
+        self.import_used_with_images(d, used, choices, same_doc, same_doc)
+    }
+
+    /// [`Self::import_used`], with the image blobs matched as those of the document they came
+    /// from when `same_doc_images`.
+    fn import_used_with_images(
+        &self,
+        d: &mut Document,
+        used: &Used,
+        choices: &SwatchChoices,
+        same_doc: bool,
+        same_doc_images: bool,
+    ) -> Result<Imported> {
         let mut out = Imported::default();
         out.relink.filters = self.filter_links(d, same_doc)?;
-        self.import_images(d, used, same_doc, &mut out);
+        let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
+        let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();
+        if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
+            return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
+        }
         self.import_swatches(d, used, choices, same_doc, &mut out);
-        // Brushes whose art shows no symbols or patterns, before the symbols and patterns whose art
-        // they may brush; the others once those are in. With `in_use_order`, the brushes are
-        // placed in use order with the others.
-        let mut added_brushes: HashSet<String> =
-            if in_use_order { HashSet::new() } else { self.import_brushes(d, used, same_doc, false, &mut out).into_iter().collect() };
+        self.import_images(d, used, same_doc_images, &mut out)?;
+        self.import_kinsoku_sets(d, used, same_doc, &mut out);
         let mut defs: Vec<Def<'_>> = vec![];
         for (r, list) in [(Res::CharStyle, &self.char_styles), (Res::ParaStyle, &self.para_styles)] {
             defs.extend(list.iter().filter(|s| used.has(r, &s.name)).map(|s| Def::Style(r, s)));
         }
         defs.extend(self.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| Def::Symbol(s, self.symbol_options.get(&s.name))));
         defs.extend(self.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).map(Def::Pattern));
-        if in_use_order {
-            defs.extend(self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name)).map(Def::Brush));
-        }
+        defs.extend(self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name)).map(Def::Brush));
         // Groups to place in order; true for a loop of definitions that use each other.
-        let groups: Vec<(Vec<Def<'_>>, bool)> = if in_use_order {
-            let (order, rest) = use_order(defs);
-            let loops = loop_groups(&rest).into_iter().map(|(at, looped)| (at.into_iter().filter_map(|i| rest.get(i).copied()).collect(), looped));
-            std::iter::once((order, false)).chain(loops).collect()
-        } else {
-            vec![(defs, false)]
-        };
-        // Styles (their colors relinked first), symbols and patterns (compared once relinked,
-        // symbols with their options too). The symbols and patterns added are relinked at the end,
-        // when every new name and graphic style id is known; with `in_use_order`, so are the
-        // styles added, which a loop of uses may place before a pattern they paint with.
-        let (mut added_symbols, mut added_patterns, mut added_styles) = (HashSet::new(), HashSet::new(), vec![]);
+        let (order, rest) = use_order(defs);
+        let loops = loop_groups(&rest).into_iter().map(|(at, looped)| (at.into_iter().filter_map(|i| rest.get(i).copied()).collect(), looped));
+        let groups: Vec<(Vec<Def<'_>>, bool)> = std::iter::once((order, false)).chain(loops).collect();
+        // Styles (their colors relinked first), symbols, patterns and brushes (compared once
+        // relinked, symbols with their options too). The styles, symbols, patterns and brushes
+        // added are relinked at the end, when every new name and graphic style id is known: a loop
+        // of uses may place one before a definition it uses.
+        let (mut added_symbols, mut added_patterns, mut added_brushes, mut added_styles) = (HashSet::new(), HashSet::new(), HashSet::new(), vec![]);
         // Each definition, whether it is in a loop, and the loop it starts.
         let steps = groups
             .iter()
@@ -1107,8 +1449,8 @@ impl Clipboard {
         let mut fresh = false;
         // The names in the document of the loop being placed, when it has them all at once.
         let mut matched: BTreeMap<(Res, String), String> = BTreeMap::new();
-        // The document's brush library, read the first time a brush is placed in use order and
-        // stored again after each brush added; nothing else in the loop changes it.
+        // The document's brush library, read the first time a brush is placed and stored again
+        // after each brush added; nothing else in the loop changes it.
         let mut library: Option<Vec<Brush>> = None;
         for (def, looped, starts) in steps {
             fresh &= looped;
@@ -1116,8 +1458,9 @@ impl Clipboard {
                 matched.clear();
             }
             // A loop of uses that the document has all at once is known under those names before
-            // its definitions are compared.
-            if let Some(group) = starts {
+            // its definitions are compared. In its own document, each definition is the
+            // document's of its name, as outside a loop.
+            if let Some(group) = starts.filter(|_| !same_doc) {
                 matched.clear();
                 match names_of_loop(d, group, &out.relink) {
                     Some(names) => {
@@ -1146,7 +1489,7 @@ impl Clipboard {
                     out.relink.attrs(&mut s.attrs);
                     let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
                     let p = place(theirs, &s, same_doc, |a, b| !fresh && a == b);
-                    if in_use_order && let Some(name) = p.new_name(&def.name) {
+                    if let Some(name) = p.new_name(&def.name) {
                         added_styles.push((r, name, def));
                     }
                     out.placed(r, &def.name, &p);
@@ -1161,11 +1504,18 @@ impl Clipboard {
                             .collect(),
                         None => HashMap::new(),
                     };
+                    // A symbol whose graphs the paste draws again with the document's designs is
+                    // also the document's one that holds its art drawn that way (an earlier paste
+                    // added it).
+                    let redrawn = (!fresh && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
+                        .then(|| self.redrawn_art(d, &def.art, &out.relink))
+                        .flatten();
                     let r = &out.relink;
                     let p = place(&mut d.symbols, def, same_doc, |a, b| {
                         !fresh
                             && options.is_none_or(|o| theirs.get(&a.name) == Some(o))
-                            && same_art(r, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
+                            && (same_art(r, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
+                                || redrawn.as_ref().is_some_and(|art| without_ids(&a.art) == *art))
                     });
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
@@ -1180,9 +1530,39 @@ impl Clipboard {
                     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
                     let same = |n: &str| !fresh && d.pattern(n).is_some_and(|x| bare(x) == bare(def) && same_art(&out.relink, &x.art, &def.art));
                     let p = existing(&def.name, d.patterns.iter().map(|p| p.name.as_str()), same_doc, same).unwrap_or_else(|| {
-                        // Its swatch comes along under the same name.
-                        let name = unique_name(&def.name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
+                        // Its swatch comes along under the same name, which skips the reserved swatch
+                        // names too, except its own name when that is reserved for a swatch of it.
+                        let skipped = Cell::new(false);
+                        let ours = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == def.name);
+                        let name = unique_name(&def.name, |n| {
+                            let used = d.pattern(n).is_some() || d.swatch_name_taken(n);
+                            let held = !used && choices.reserved.get(n).is_some_and(|w| n != def.name || !ours(w));
+                            skipped.set(skipped.get() || held);
+                            used || held
+                        });
+                        out.reserved_named |= skipped.get();
                         add_pattern(d, PatternDef { name: name.clone(), ..def.clone() });
+                        // The name is left to a swatch it is reserved for that places the pattern
+                        // otherwise; the swatch the pattern comes with gets another.
+                        let placed = choices.reserved.get(&name).is_some_and(|w| ours(w) && w.paint != pattern_paint(&def.name));
+                        if placed && d.swatches.last().is_some_and(|w| w.name == name) {
+                            let other = unique_name(&name, |n| n == name || d.swatch_name_taken(n) || choices.reserved.contains_key(n));
+                            if let Some(w) = d.swatches.last_mut() {
+                                w.name = other;
+                            }
+                        }
+                        // A pattern that comes in under another name than the one reserved for its
+                        // swatch, because a pattern has that name, keeps that name for its swatch
+                        // when no swatch or color group uses it.
+                        let own = name != def.name
+                            && !d.swatch_name_taken(&def.name)
+                            && choices.reserved.get(&def.name).is_some_and(|w| w.paint == pattern_paint(&def.name));
+                        if own && d.swatches.last().is_some_and(|w| w.name == name) {
+                            if let Some(w) = d.swatches.last_mut() {
+                                w.name = def.name.clone();
+                            }
+                            out.reserved_named = true;
+                        }
                         Placed::added(&def.name, name)
                     });
                     added_patterns.extend(p.new_name(&def.name));
@@ -1200,10 +1580,8 @@ impl Clipboard {
                 }
             }
         }
-        if !in_use_order {
-            added_brushes.extend(self.import_brushes(d, used, same_doc, true, &mut out));
-        }
         self.import_graphic_styles(d, used, same_doc, &mut out);
+        self.import_graph_designs(d, used, same_doc, &mut out)?;
         for (r, name, def) in added_styles {
             let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
             if let Some(s) = theirs.iter_mut().find(|s| s.name == name) {
@@ -1214,6 +1592,7 @@ impl Clipboard {
         for s in d.symbols.iter_mut().filter(|s| added_symbols.contains(&s.name)) {
             out.relink.node(Arc::make_mut(&mut s.art));
         }
+        out.added_symbols = added_symbols.into_iter().collect();
         for p in d.patterns.iter_mut().filter(|p| added_patterns.contains(&p.name)) {
             for a in &mut p.art {
                 out.relink.node(Arc::make_mut(a));
@@ -1230,14 +1609,92 @@ impl Clipboard {
             && out.relink.filters.is_empty()
             && out.relink.styles.is_empty()
             && out.relink.colors.is_empty()
+            && out.relink.kinsoku.is_empty()
             && used.styles.is_empty());
+        out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
+    }
+
+    /// Add the custom Kinsoku sets that the pasted paragraphs and the used paragraph styles hold
+    /// to `d`'s sets, and record in [`Relink::kinsoku`] which set of `d` each one takes. A set
+    /// takes `d`'s set of its name (in any case) when that has the same characters, or, pasted
+    /// back into its own document, in any case; else a numbered copy of it ("Tight 2") with the
+    /// same characters. Any other set is added under a free name that fits [`KINSOKU_NAME_MAX`]
+    /// ([`unique_kinsoku_name`]), so editing `d`'s set of that name leaves the pasted paragraphs
+    /// alone. When `d` already holds [`KINSOKU_SETS_MAX`] sets, or the pasted set's own name is
+    /// longer than a name can be, the paragraphs and styles take Hard.
+    fn import_kinsoku_sets(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) {
+        let mut found: Vec<KinsokuSet> = vec![];
+        let mut seen: HashSet<KinsokuSet> = HashSet::new();
+        let mut note = |set: &KinsokuSet| {
+            if !seen.contains(set) {
+                seen.insert(set.clone());
+                found.push(set.clone());
+            }
+        };
+        let mut nodes = |n: &Node| {
+            // Opacity-mask art included.
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+                if let NodeKind::Text(t) = &m.kind {
+                    t.para_styles().filter_map(|p| p.kinsoku_set.as_deref()).for_each(&mut note);
+                }
+                // The paragraph attributes a graph keeps for its labels.
+                if let Some(spec) = m.extras().graph.as_deref() {
+                    let l = &spec.label_styles;
+                    [&l.values_para, &l.categories_para, &l.legend_para]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.kinsoku_set.as_deref())
+                        .for_each(&mut note);
+                }
+            });
+        };
+        self.nodes.iter().for_each(&mut nodes);
+        self.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).for_each(|s| nodes(s.art.as_ref()));
+        self.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).flat_map(|p| p.art.iter()).for_each(|a| nodes(a.as_ref()));
+        self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name)).flat_map(Brush::art).for_each(&mut nodes);
+        let styles = self.para_styles.iter().filter(|s| used.has(Res::ParaStyle, &s.name));
+        for set in styles.filter_map(|s| s.attrs.get("kinsoku_set")).filter_map(|v| serde_json::from_value::<KinsokuSet>(v.clone()).ok()) {
+            note(&set);
+        }
+        for set in found {
+            let lower = set.name.to_lowercase();
+            let mut copies: Vec<&KinsokuSet> =
+                d.kinsoku_sets.iter().filter(|x| copy_of(&lower, &x.name.to_lowercase()) || kinsoku_copy_of(&set.name, &x.name)).collect();
+            // The set of its name first.
+            copies.sort_by_key(|x| !KinsokuSet::same_name(&x.name, &set.name));
+            let own = copies.first().copied().filter(|x| same_doc && KinsokuSet::same_name(&x.name, &set.name));
+            let to = match own.or_else(|| copies.iter().copied().find(|x| kinsoku_chars(x) == kinsoku_chars(&set))) {
+                Some(x) => {
+                    if !KinsokuSet::same_name(&x.name, &set.name) {
+                        out.renamed.push(json!({"kind": "kinsokuSet", "from": set.name, "to": x.name}));
+                    }
+                    Some(Arc::new(x.clone()))
+                }
+                None => {
+                    let name = unique_kinsoku_name(&set.name, &d.kinsoku_sets);
+                    (d.kinsoku_sets.len() < KINSOKU_SETS_MAX && name.chars().count() <= KINSOKU_NAME_MAX).then(|| {
+                        let added = KinsokuSet { name: name.clone(), ..set.clone() };
+                        d.kinsoku_sets.push(added.clone());
+                        out.added += 1;
+                        if name != set.name {
+                            out.renamed.push(json!({"kind": "kinsokuSet", "from": set.name, "to": name}));
+                        }
+                        Arc::new(added)
+                    })
+                }
+            };
+            if to.as_deref() != Some(&set) {
+                out.relink.kinsoku.insert(set, to);
+            }
+        }
     }
 
     /// How the pasted SVG filter effects relink ([`Relink::filters`]). Each names the document's
     /// filter of its name; one that draws another definition than that filter takes the document's
     /// filter when pasted back into the document it came from, and elsewhere keeps its own under a
-    /// name no filter or effect of the document gives, so editing or deleting the document's filter leaves it alone. When that name would
+    /// name no filter or effect of the document gives, so editing or deleting the document's filter leaves it alone; an
+    /// effect of the document that draws the same definition under a name no filter has gives that name. When that name would
     /// make the filter too long to draw, the free name is a shorter start of its name ("Shif"), else
     /// a free letter, digit or other printable ASCII character; the filter's id is always its name. An error when no free name fits.
     fn filter_links(&self, d: &Document, same_doc: bool) -> Result<BTreeMap<(String, String), (String, String)>> {
@@ -1254,11 +1711,17 @@ impl Clipboard {
         for a in self.brushes.iter().flat_map(Brush::art) {
             node_filters(a, &mut found);
         }
+        // A design the document has under the same name stays its own, so its art here is not pasted.
+        for g in self.graph_designs.iter().filter(|g| !d.graph_designs.iter().any(|x| x.name == g.name)) {
+            node_filters(&g.art, &mut found);
+        }
         for g in &self.graphic_styles {
             appearance_filters(&g.appearance, &mut found);
         }
         let mut taken: BTreeSet<String> = d.svg_filters.iter().map(|f| f.name.clone()).chain(found.iter().map(|(n, _)| n.clone())).collect();
         let mut effects_read = false;
+        // The filter effects of the document, by name and definition.
+        let mut held_effects = BTreeSet::new();
         let mut links = BTreeMap::new();
         for (name, xml) in found {
             let Some(held) = d.svg_filters.iter().find(|f| f.name == name).filter(|f| f.xml != xml.trim()) else { continue };
@@ -1272,13 +1735,27 @@ impl Clipboard {
                     effects_read = true;
                     for root in d.art_roots() {
                         node_filter_names(root, &mut taken);
+                        node_filters(root, &mut held_effects);
                     }
                     for a in vectorcraft_brush::library(d).iter().flat_map(Brush::art) {
                         node_filter_names(a, &mut taken);
+                        node_filters(a, &mut held_effects);
                     }
                     for g in &d.graphic_styles {
                         appearance_filter_names(&g.appearance, &mut taken);
+                        appearance_filters(&g.appearance, &mut held_effects);
                     }
+                }
+                // An effect of the document that already draws this filter under a name no filter
+                // of the document has (one pasted or loaded before) gives its name, so pasting or
+                // loading the same filter again adds no other name.
+                let earlier = held_effects.iter().find(|(n, x)| {
+                    !d.svg_filters.iter().any(|f| &f.name == n)
+                        && vectorcraft_render::effects::svg_filter::with_id(&xml, n).is_some_and(|drawn| drawn == *x)
+                });
+                if let Some((n, x)) = earlier {
+                    links.insert((name, xml), (n.clone(), x.clone()));
+                    continue;
                 }
                 // Free names made from the starts of the name, longest first, then free letters and
                 // digits, then other single printable ASCII characters: the first under which the
@@ -1312,51 +1789,87 @@ impl Clipboard {
     }
 
     /// Image blobs: a different blob under a key the document uses gets a new key.
-    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) {
-        for (key, blob) in self.images.iter().filter(|(k, _)| used.has(Res::Image, k)) {
-            let p = existing(key, d.images.keys().map(String::as_str), same_doc, |k| d.images.get(k) == Some(blob)).unwrap_or_else(|| {
+    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        let mut destination_mappings = BTreeMap::<String, BTreeSet<BTreeMap<String, String>>>::new();
+        if !used.mapped_images.is_empty() {
+            super::super::links::visit_plate_images(d, |im| {
+                if let Some(link) = &im.link {
+                    destination_mappings.entry(im.key.clone()).or_default().insert(link.plate_names.clone());
+                }
+            });
+        }
+        for (key, original) in self.images.iter().filter(|(k, _)| used.has(Res::Image, k)) {
+            let names: BTreeMap<_, _> = original
+                .spot_plates()
+                .into_iter()
+                .filter_map(|(from, _)| out.relink.renames.get(&Res::Swatch)?.get(&from).map(|to| (from, to.clone())))
+                .collect();
+            let rewritten = crate::cmd::links::rename_image_plates(original, &names).map_err(|reason| bad("edit.paste", reason))?;
+            if rewritten.is_some() {
+                out.relink.plate_names.insert(key.clone(), names);
+            }
+            let blob = rewritten.as_ref().unwrap_or(original);
+            let reuse_source = same_doc && rewritten.is_none();
+            let final_mappings: Option<BTreeSet<_>> = used.mapped_images.get(key).map(|maps| {
+                maps.iter()
+                    .map(|(names, absent)| {
+                        let mut names = names.clone();
+                        out.relink.image_plate_names(key, &mut names, absent);
+                        names
+                    })
+                    .collect()
+            });
+            let candidates =
+                d.images.keys().filter(|k| final_mappings.as_ref().is_none_or(|maps| destination_mappings.get(k.as_str()) == Some(maps)));
+            let found = existing(key, candidates.map(String::as_str), reuse_source, |k| d.images.get(k) == Some(blob));
+            let p = found.unwrap_or_else(|| {
                 let k = unique_name(key, |n| d.images.contains_key(n));
                 d.images.insert(k.clone(), blob.clone());
                 Placed::added(key, k)
             });
             out.placed(Res::Image, key, &p);
         }
-    }
-
-    /// The brushes whose art shows symbols or patterns (`late`), or the others: each one the
-    /// document has (its art compared once relinked) is used, the others are added. → the names of
-    /// those added, whose art is relinked at the end.
-    fn import_brushes(&self, d: &mut Document, used: &Used, same_doc: bool, late: bool, out: &mut Imported) -> Vec<String> {
-        let brushes: Vec<&Brush> = self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name) && shows_definitions(b) == late).collect();
-        if brushes.is_empty() {
-            return vec![];
-        }
-        let mut lib = vectorcraft_brush::library(d);
-        let mut added = vec![];
-        for b in brushes {
-            let r = &out.relink;
-            let p = place(&mut lib, b, same_doc, |ours, theirs| same_brush(r, ours, theirs));
-            added.extend(p.new_name(&b.name));
-            out.placed(Res::Brush, &b.name, &p);
-        }
-        if !added.is_empty() {
-            vectorcraft_brush::store(d, &lib);
-        }
-        added
+        Ok(())
     }
 
     /// Global and spot colours (a name conflict merges or adds as `choices` say), then the tint
     /// swatches of the tints used and the gradient swatches.
     fn import_swatches(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool, out: &mut Imported) {
+        // Plate-only names still occupy the incoming raster's namespace.
+        let plate_names: BTreeSet<String> = self
+            .images
+            .iter()
+            .filter(|(key, _)| used.has(Res::Image, key))
+            .flat_map(|(_, blob)| blob.spot_plates().into_iter().map(|(name, _)| name))
+            .chain(used.image_plates.iter().cloned())
+            .collect();
+        let orphaned: BTreeSet<_> = if plate_names.is_empty() {
+            BTreeSet::new()
+        } else {
+            let (stored, linked) = super::super::links::document_plate_usage(d);
+            stored.into_iter().flatten().map(|(name, _)| name).chain(linked).filter(|name| d.swatch(name).is_none()).collect()
+        };
+        let mut occupied = plate_names.clone();
+        occupied.extend(orphaned.iter().cloned());
+        for swatch in self.swatches.iter().filter(|w| used.carries(w)) {
+            occupied.insert(swatch.name.clone());
+        }
+        let namespace = SwatchNames { plates: plate_names, occupied, orphaned };
         let conflicts: BTreeSet<String> =
             if same_doc { BTreeSet::new() } else { self.conflicts(d, used).into_iter().map(|(w, _)| w.name.clone()).collect() };
         let bases: Vec<&Swatch> = self.swatches.iter().filter(|w| is_base(w) && used.has(Res::Swatch, &w.name)).collect();
         for w in &bases {
             let p = if conflicts.contains(&w.name) && choices.of(&w.name) == SwatchChoice::Merge {
                 out.merged += 1;
+                out.merged_swatches.insert(w.name.clone());
+                if namespace.plates.contains(&w.name) && d.swatch(&w.name).is_some_and(|existing| !existing.spot) {
+                    out.warnings.push(format!("the image plate `{}` uses the document's process swatch for separations", w.name));
+                }
                 Placed::Existing
             } else {
-                add_swatch(d, w, same_doc)
+                let (p, reserved_named) = add_swatch(d, w, w, same_doc, &choices.reserved, &out.relink, &namespace);
+                out.reserved_named |= reserved_named;
+                p
             };
             out.placed(Res::Swatch, &w.name, &p);
         }
@@ -1371,7 +1884,8 @@ impl Clipboard {
         for def in self.swatches.iter().filter(|w| !is_base(w) && used.carries(w)) {
             let mut w = def.clone();
             out.relink.paint(&mut w.paint);
-            let p = add_swatch(d, &w, same_doc);
+            let (p, reserved_named) = add_swatch(d, &w, def, same_doc, &choices.reserved, &out.relink, &namespace);
+            out.reserved_named |= reserved_named;
             out.placed(Res::Swatch, &def.name, &p);
         }
     }
@@ -1403,6 +1917,71 @@ impl Clipboard {
             out.relink.styles.insert(g.id, d.graphic_style_id(i));
         }
     }
+
+    /// Symbol art `art` relinked by `relink` with its graphs drawn again with the designs `d` holds
+    /// under a name whose design the clipboard lacks or holds with other art, as a paste that adds
+    /// the symbol draws it, its ids left out ([`without_ids`]). `None` when no graph of it draws
+    /// with such a design.
+    fn redrawn_art(&self, d: &mut Document, art: &Arc<Node>, relink: &Relink) -> Option<Node> {
+        let theirs = |n: &str| self.graph_designs.iter().find(|g| g.name == n);
+        let differs: BTreeSet<String> = d
+            .graph_designs
+            .iter()
+            .filter(|x| theirs(&x.name).is_none_or(|g| !Arc::ptr_eq(&g.art, &x.art) && g.art != x.art))
+            .map(|x| x.name.clone())
+            .collect();
+        if differs.is_empty() || !crate::cmd::graph::holds_designs(art, &differs) {
+            return None;
+        }
+        let mut n = (**art).clone();
+        relink.node(&mut n);
+        crate::cmd::graph::redraw_detached(d, &mut n, &differs);
+        Some(without_ids(&n))
+    }
+
+    /// Graph designs: the document's design of a name stays as it is and the pasted graphs draw
+    /// with it ([`Imported::kept_designs`]); a design the document lacks is added under its name, its art following the
+    /// resources placed above, with fresh ids. Called once every other resource is placed.
+    fn import_graph_designs(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        // Every name the pasted graphs draw with whose design in the document would draw them
+        // otherwise: another design of that name, one the clipboard holds no design for (deleted
+        // and made again), or, from another document, the same art when a resource came in renamed
+        // or a swatch took the document's color, that the design's art uses. (An SVG filter effect
+        // carries its definition, so a filter that draws otherwise makes the art differ.)
+        let defs = self.defs(&self.graph_designs);
+        let moved = |n: &str| {
+            if same_doc || (out.relink.renames.is_empty() && out.merged_swatches.is_empty()) {
+                return false;
+            }
+            let uses = designs_used(&defs, &[n.to_string()]);
+            out.relink.renames.iter().any(|(r, names)| names.keys().any(|from| uses.has(*r, from)))
+                || out.merged_swatches.iter().any(|w| uses.has(Res::Swatch, w))
+        };
+        let differs = |n: &str| {
+            let ours = d.graph_designs.iter().find(|x| x.name == n);
+            let theirs = self.graph_designs.iter().find(|g| g.name == n);
+            ours.is_some_and(|x| theirs.is_none_or(|g| !Arc::ptr_eq(&g.art, &x.art) && g.art != x.art) || moved(n))
+        };
+        let named = used.names.get(&Res::GraphDesign).into_iter().flatten();
+        let kept: Vec<String> = named.filter(|n| differs(n)).cloned().collect();
+        out.kept_designs.extend(kept);
+        for g in self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)) {
+            if d.graph_designs.iter().any(|x| x.name == g.name) {
+                out.placed(Res::GraphDesign, &g.name, &Placed::Existing);
+                continue;
+            }
+            if d.graph_designs.len() >= GraphDesign::MAX {
+                return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
+            }
+            let mut art = (*g.art).clone();
+            out.relink.node(&mut art);
+            let art = d.reid(&art);
+            d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(art) });
+            out.placed(Res::GraphDesign, &g.name, &Placed::Added);
+            out.added_designs.insert(g.name.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Where a loaded text style is in the document ([`import_text_styles`]).
@@ -1429,7 +2008,9 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
     let used = Used::of_text_styles(&Defs::of(src, &library), chars, paras);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
     let before = [&d.char_styles, &d.para_styles].map(|l| l.iter().map(|s| s.name.clone()).collect::<BTreeSet<_>>());
-    let out = clip.import_used(d, &used, &SwatchChoices::default(), false, true)?;
+    let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
+    // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
+    crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let mut placed: Vec<LoadedStyle> = vec![];
     for (para, r, list) in [(false, Res::CharStyle, &clip.char_styles), (true, Res::ParaStyle, &clip.para_styles)] {
         for s in list {
@@ -1442,13 +2023,513 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
     Ok(placed)
 }
 
-/// Swatch `w` in `d` ([`existing`]), else added under a free name (swatches and colour groups
-/// share one namespace).
-fn add_swatch(d: &mut Document, w: &Swatch, same_doc: bool) -> Placed {
+/// Add to `d` the swatches, patterns, symbols and brushes (and what their art uses) that the
+/// appearance `look` of `src` and the character style attributes `attrs` of `src` paint with, as
+/// [`import_text_styles`] adds those of loaded styles, and give back `look` and `attrs` relinked to
+/// them (a resource `d` has under the same name and with the same contents is used; another is
+/// added under a free name; a global or spot color whose name `d` gives another color is `d`'s;
+/// an SVG filter whose name `d` gives another filter is renamed).
+pub(crate) fn import_looks(
+    src: &Document,
+    d: &mut Document,
+    look: &Appearance,
+    attrs: &Map<String, Value>,
+) -> Result<(Appearance, Map<String, Value>)> {
+    let library = OnceCell::new();
+    let defs = Defs::of(src, &library);
+    let mut used = Used::default();
+    used.follow(&defs, vec![Source::Appearance(look), Source::Attrs(attrs)]);
+    // The look goes on an empty path, so that its SVG filters are renamed where `d` gives their
+    // names other filters, as a pasted object's are.
+    let carrier = Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::default(), look.clone());
+    let clip = Clipboard::with_used(src, &used, &library, vec![carrier]);
+    let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
+    // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
+    crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
+    let (mut look, mut attrs) = (look.clone(), attrs.clone());
+    out.relink.appearance(&mut look);
+    out.relink.attrs(&mut attrs);
+    Ok((look, attrs))
+}
+
+/// The resources graph designs `names` of `src` use, through the definitions they lead to.
+fn designs_used(defs: &Defs<'_>, names: &[String]) -> Used {
+    let mut used = Used::default();
+    let mut todo = vec![];
+    for n in names {
+        used.note(defs, Ref::Name(Res::GraphDesign, n), &mut todo);
+    }
+    used.follow(defs, todo);
+    used
+}
+
+/// A document holding `src`'s graph designs and the swatches, patterns, symbols, styles, brushes
+/// and images their art uses, and nothing else: what a document opened as a library keeps for the
+/// Graph Column and Graph Marker dialogs. `None` when `src` has no graph designs.
+pub(crate) fn graph_design_library(src: &Document) -> Option<Document> {
+    if src.graph_designs.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = src.graph_designs.iter().map(|g| g.name.clone()).collect();
+    let library = OnceCell::new();
+    let used = designs_used(&Defs::of(src, &library), &names);
+    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    let mut d = clip.to_document();
+    // A new document's default swatches and graphic styles give way to the source's of the same
+    // name or id, so a design draws with the source's.
+    let defaults = d.swatches.len().saturating_sub(clip.swatches.len());
+    let mut i = 0;
+    d.swatches.retain(|s| {
+        i += 1;
+        i > defaults || !clip.swatches.iter().any(|c| c.name == s.name)
+    });
+    // The swatch groups are all a new document's.
+    for g in d.swatch_groups.iter_mut() {
+        g.swatches.retain(|s| !clip.swatches.iter().any(|c| c.name == s.name));
+    }
+    let defaults = d.graphic_styles.len().saturating_sub(clip.graphic_styles.len());
+    let mut i = 0;
+    d.graphic_styles.retain(|g| {
+        i += 1;
+        i > defaults || !clip.graphic_styles.iter().any(|c| (c.id != 0 && c.id == g.id) || c.name == g.name)
+    });
+    // The symbols keep their Symbol Options, which the document keeps by name.
+    for (name, options) in &clip.symbol_options {
+        options.give(&mut d, name);
+    }
+    d.title = src.title.clone();
+    Some(d)
+}
+
+/// Add graph designs `names` of `src` to `d`, with the swatches, patterns, symbols, styles,
+/// brushes and images their art uses, placed as Paste places them ([`Clipboard::import_into`]; a
+/// global or spot color whose name `d` gives another color is `d`'s). A design `d` has under the
+/// same name stays as it is, and the art of `src`'s design of that name is not followed. → the
+/// names of the designs added ([`Imported::added_designs`]): those of `names` `d` lacked, and those
+/// their art uses; with the symbols added and the designs `d` kept that their art draws with
+/// ([`Imported::added_symbols`], [`Imported::kept_designs`]). An error, with `d` unchanged, when `d`
+/// would hold more than [`GraphDesign::MAX`] designs.
+pub(crate) fn import_graph_designs(src: &Document, d: &mut Document, names: &[String]) -> Result<Imported> {
+    let library = OnceCell::new();
+    let held = |n: &str| d.graph_designs.iter().any(|x| x.name == n);
+    let followed: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| names.contains(&g.name) || !held(&g.name)).cloned().collect();
+    let used = designs_used(&Defs { graph_designs: &followed, ..Defs::of(src, &library) }, names);
+    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    clip.import_used(d, &used, &SwatchChoices::default(), false)
+}
+
+/// Whether `name` ends in a space and a number, as a numbered copy's name ("Ink 2") does.
+pub(crate) fn numbered_name(name: &str) -> bool {
+    name.rsplit_once(' ').is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Incoming plate and swatch names stay available to their original owners.
+struct SwatchNames {
+    plates: BTreeSet<String>,
+    occupied: BTreeSet<String>,
+    orphaned: BTreeSet<String>,
+}
+
+/// Whether a name ends in the fingerprint syntax of a shortened swatch copy.
+fn has_swatch_source_tag(name: &str) -> bool {
+    name.rsplit_once('~').is_some_and(|(_, tag)| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Old aliases reserved 21 bytes for numbering and could lose up to three more at a UTF-8 boundary.
+fn could_be_legacy_plate_prefix(name: &str) -> bool {
+    let limit = vectorcraft_doc::separated::MAX_NAME - 21;
+    (limit - 3..=limit).contains(&name.len())
+}
+
+/// A numbered swatch copy, shortening only raster plate names at a UTF-8 boundary.
+pub(in crate::cmd) fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
+    let number = format!(" {i}");
+    let source_tag = has_swatch_source_tag(base);
+    let needs_shortening = base.len().saturating_add(number.len()) > vectorcraft_doc::separated::MAX_NAME;
+    let suffix = if plate && (source_tag || needs_shortening || could_be_legacy_plate_prefix(base)) {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(base.as_bytes());
+        format!("~{digest:x}{number}")
+    } else {
+        number
+    };
+    let mut end = base.len();
+    if plate {
+        end = end.min(vectorcraft_doc::separated::MAX_NAME.saturating_sub(suffix.len()));
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    format!("{}{suffix}", &base[..end])
+}
+
+/// Whether a name is a numbered copy produced for a raster plate swatch.
+pub(in crate::cmd) fn numbered_swatch_copy(base: &str, name: &str) -> bool {
+    name.rsplit_once(' ').is_some_and(|(_, suffix)| suffix.parse::<usize>().is_ok_and(|i| i >= 2 && numbered_swatch_name(base, i, true) == name))
+}
+
+/// A plate copy with ambiguous provenance must carry the full source name's tag.
+fn swatch_copy(base: &str, name: &str, plate: bool) -> bool {
+    let tagged = name.rsplit_once(' ').is_some_and(|(head, _)| has_swatch_source_tag(head));
+    if plate && name != base && (tagged || could_be_legacy_plate_prefix(base)) { numbered_swatch_copy(base, name) } else { copy_of(base, name) }
+}
+
+/// Swatch `w` in `d` ([`existing_matching`]), else added under a free name (swatches and colour groups
+/// share one namespace) → where it went, and whether `reserved` changed its name. `source` is the
+/// pasted swatch `w` stands for, before its links were relinked. A numbered name skips the names
+/// in `reserved`. A numbered name in `reserved` ("Ink 2") that `d` does not use is kept for the
+/// swatch it is reserved for: that swatch comes in under it, not as a numbered copy of it that `d`
+/// has, and another swatch of that name gets a number. A numbered copy in `d` whose name is
+/// reserved for another swatch, and that is that swatch with its links as `relink` gives them, is
+/// left to it, whether or not the import brings that swatch.
+fn add_swatch(
+    d: &mut Document,
+    w: &Swatch,
+    source: &Swatch,
+    same_doc: bool,
+    reserved: &BTreeMap<String, Swatch>,
+    relink: &Relink,
+    namespace: &SwatchNames,
+) -> (Placed, bool) {
+    let plate = namespace.plates.contains(&w.name);
+    let copy = |n: &str| swatch_copy(&w.name, n, plate);
+    let permitted = |n: &str| n == w.name || (!namespace.occupied.contains(n) && (!plate || n.len() <= vectorcraft_doc::separated::MAX_NAME));
     let same = |n: &str| d.swatch(n).is_some_and(|t| *t == Swatch { name: n.to_string(), ..w.clone() });
-    existing(&w.name, d.swatches_iter().map(|t| t.name.as_str()), same_doc, same).unwrap_or_else(|| {
-        let name = d.free_swatch_name(&w.name);
-        d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
-        Placed::added(&w.name, name)
-    })
+    let kept = (!same_doc && numbered_name(&w.name) && !d.swatch_name_taken(&w.name)).then(|| reserved.get(&w.name)).flatten();
+    let (owns, held) = (kept.is_some_and(|o| o == source), kept.is_some_and(|o| o != source));
+    let is_owner = |t: &Swatch, o: &Swatch| {
+        let mut o = o.clone();
+        relink.paint(&mut o.paint);
+        *t == o
+    };
+    let theirs = |n: &str| n != w.name && copy(n) && reserved.get(n).is_some_and(|o| o != source && d.swatch(n).is_some_and(|t| is_owner(t, o)));
+    let names = || d.swatches_iter().map(|t| t.name.as_str());
+    let excluded = Cell::new(false);
+    let found = existing_matching(
+        &w.name,
+        names().filter(|n| {
+            let t = theirs(n);
+            excluded.set(excluded.get() || t);
+            !t && (!plate || permitted(n))
+        }),
+        same_doc,
+        same,
+        copy,
+    );
+    let reused = |p: &Option<Placed>| match p {
+        Some(Placed::Reused(n)) => Some(n.clone()),
+        _ => None,
+    };
+    let passed_over = excluded.get() && reused(&found) != reused(&existing_matching(&w.name, names(), same_doc, same, copy));
+    let over_copy = match found {
+        Some(p) if !owns => return (p, passed_over),
+        found => found.is_some(),
+    };
+    let mut skipped = held;
+    let name = if d.swatch_name_taken(&w.name) || held || (plate && namespace.orphaned.contains(&w.name)) {
+        let mut free = |n: &String| {
+            let taken = d.swatch_name_taken(n);
+            skipped |= !taken && reserved.contains_key(n);
+            !taken && !reserved.contains_key(n) && permitted(n)
+        };
+        (2..).map(|i| numbered_swatch_name(&w.name, i, plate)).find(&mut free).unwrap_or_else(|| d.free_swatch_name(&w.name))
+    } else {
+        w.name.clone()
+    };
+    d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
+    (Placed::added(&w.name, name), over_copy || skipped || passed_over)
+}
+
+#[cfg(test)]
+mod separated_tests {
+    use super::*;
+    use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+
+    /// Native spot samples with the supplied names and equal swatch colors.
+    fn ink_clipboard(names: &[String]) -> (Clipboard, Used) {
+        let plates = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| InkPlate { name: name.clone(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![64 * (i as u8 + 1)] })
+            .collect();
+        let separated = Separated::new(1, 1, plates).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+        let swatches = names
+            .iter()
+            .map(|name| Swatch { name: name.clone(), paint: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: true })
+            .collect();
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob)]), swatches, ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        used.names.entry(Res::Swatch).or_default().extend(names.iter().cloned());
+        (clip, used)
+    }
+
+    /// Paste the clipboard's resources with Add selected for every swatch conflict.
+    fn paste_inks(clip: &Clipboard, used: &Used, d: &mut Document) -> Imported {
+        let mut out = Imported::default();
+        clip.import_swatches(d, used, &SwatchChoices::add_all(), false, &mut out);
+        clip.import_images(d, used, false, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pasted_raster_swatches_distinguish_legacy_prefixes_from_numbered_aliases() {
+        for (len, reusable) in [(MAX_NAME - 25, true), (MAX_NAME - 24, false), (MAX_NAME - 21, false), (MAX_NAME - 20, true)] {
+            let name = "A".repeat(len);
+            let (clip, used) = ink_clipboard(std::slice::from_ref(&name));
+            let mut d = Document::new(10.0, 10.0);
+            let alias = format!("{name} 2");
+            d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+            d.swatches.push(Swatch { name: alias.clone(), ..clip.swatches[0].clone() });
+            let first = paste_inks(&clip, &used, &mut d);
+            let pasted_name = first.relink.renamed(Res::Swatch, &name);
+            assert_eq!(pasted_name == alias, reusable, "source name length {len}");
+            let repeated = paste_inks(&clip, &used, &mut d);
+            assert_eq!(repeated.relink.renamed(Res::Swatch, &name), pasted_name);
+            assert_eq!(repeated.relink.renamed(Res::Image, "ink"), first.relink.renamed(Res::Image, "ink"));
+        }
+    }
+
+    /// Equal prefixes and equal colors still denote distinct inks after source swatches move.
+    #[test]
+    fn pasted_long_ink_names_keep_their_identity_when_swatches_are_reordered() {
+        let names = [format!("{}A", "S".repeat(MAX_NAME - 1)), format!("{}B", "S".repeat(MAX_NAME - 1))];
+        let (mut clip, used) = ink_clipboard(&names);
+        let mut d = Document::new(10.0, 10.0);
+        for swatch in &clip.swatches {
+            d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..swatch.clone() });
+        }
+        let first = paste_inks(&clip, &used, &mut d);
+        let original = d.images[&first.relink.renamed(Res::Image, "ink")].separated().unwrap();
+        assert_ne!(original.plates[0].name, original.plates[1].name);
+        let counts = (d.swatches.len(), d.images.len());
+        clip.swatches.reverse();
+        let repeated = paste_inks(&clip, &used, &mut d);
+        let pasted = d.images[&repeated.relink.renamed(Res::Image, "ink")].separated().unwrap();
+        assert_eq!(pasted.plates, original.plates, "reordering source swatches cannot swap the stored ink identities");
+        assert_eq!((d.swatches.len(), d.images.len()), counts);
+    }
+
+    /// A source name that resembles another ink's tagged copy must keep its own identity.
+    #[test]
+    fn pasted_tag_shaped_ink_names_keep_their_own_plate() {
+        let name = "S".repeat(MAX_NAME);
+        let (probe, used) = ink_clipboard(std::slice::from_ref(&name));
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..probe.swatches[0].clone() });
+        let first = paste_inks(&probe, &used, &mut d);
+        let alias = first.relink.renamed(Res::Swatch, &name);
+        let other = alias.rsplit_once(' ').unwrap().0.to_string();
+        assert_ne!(other, name);
+        let (mut clip, used) = ink_clipboard(&[name, other]);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[1].clone() });
+        let result = paste_inks(&clip, &used, &mut d);
+        let original = d.images[&result.relink.renamed(Res::Image, "ink")].separated().unwrap();
+        assert_eq!(original.plates[0].name, alias);
+        assert_ne!(original.plates[0].name, original.plates[1].name);
+        assert_eq!(original.plates[0].data, [64]);
+        assert_eq!(original.plates[1].data, [128]);
+        let counts = (d.swatches.len(), d.images.len());
+        clip.swatches.reverse();
+        let result = paste_inks(&clip, &used, &mut d);
+        let repeated = d.images[&result.relink.renamed(Res::Image, "ink")].separated().unwrap();
+        assert_eq!(repeated.plates, original.plates);
+        assert_eq!((d.swatches.len(), d.images.len()), counts);
+    }
+
+    /// A raster must leave an incoming artwork swatch's original name available to it.
+    #[test]
+    fn pasted_plate_names_do_not_take_incoming_artwork_swatch_names() {
+        let name = "SpotRed".to_string();
+        let (mut clip, mut used) = ink_clipboard(std::slice::from_ref(&name));
+        let artwork = "SpotRed 2".to_string();
+        clip.swatches.push(Swatch { name: artwork.clone(), ..clip.swatches[0].clone() });
+        used.names.entry(Res::Swatch).or_default().insert(artwork.clone());
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+        let result = paste_inks(&clip, &used, &mut d);
+        let plate = &d.images[&result.relink.renamed(Res::Image, "ink")].separated().unwrap().plates[0];
+        assert_ne!(plate.name, artwork);
+        assert_eq!(result.relink.renamed(Res::Swatch, &artwork), artwork);
+        assert!(d.swatch(&plate.name).is_some_and(|w| w.spot));
+        assert!(d.swatch(&artwork).is_some_and(|w| w.spot));
+        assert_eq!(plate.data, [64]);
+    }
+
+    #[test]
+    fn pasted_rasters_reserve_destination_link_mappings() {
+        let (clip, used) = ink_clipboard(&["SpotRed".to_string()]);
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..clip.swatches[0].clone() });
+        let mut link = vectorcraft_doc::links::LinkInfo::new("/images/linked.tiff");
+        link.plate_names.insert("Stored".into(), "SpotRed 2".into());
+        let image = vectorcraft_doc::ImageObject {
+            key: "missing".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::IDENTITY,
+            link: Some(link),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = d.alloc_id();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+
+        let result = paste_inks(&clip, &used, &mut d);
+        let plate = &d.images[&result.relink.renamed(Res::Image, "ink")].spot_plates()[0];
+        assert!(d.swatch(&plate.0).is_some_and(|swatch| swatch.spot));
+        assert!(d.swatch("SpotRed 2").is_none());
+    }
+
+    #[test]
+    fn pasted_raster_swatches_ignore_unused_destination_blobs() {
+        let (clip, used) = ink_clipboard(&["SpotRed".to_string()]);
+        let mut d = Document::new(10.0, 10.0);
+        d.images.insert("unused".into(), clip.images["ink"].clone());
+        let result = paste_inks(&clip, &used, &mut d);
+        assert_eq!(result.relink.renamed(Res::Swatch, "SpotRed"), "SpotRed");
+    }
+
+    /// Add keeps names storable and avoids inks whose swatches were deleted.
+    #[test]
+    fn pasted_separated_images_choose_storable_unoccupied_names() {
+        for name in ["SpotRed".to_string(), "S".repeat(MAX_NAME), format!("{}é", "é".repeat(126)), "界".repeat(MAX_NAME / 3)] {
+            for conflict in [false, true] {
+                let mut base = name.as_str();
+                while base.len() + 2 > MAX_NAME {
+                    base = &base[..base.char_indices().last().unwrap().0];
+                }
+                let occupied = format!("{base} 2");
+                let unrelated = format!("{base} ?");
+                let overflow = format!("{} {}", base.chars().take(3).collect::<String>(), "9".repeat(240));
+                let plates = vec![
+                    InkPlate { name: name.clone(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] },
+                    InkPlate { name: occupied.clone(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![64] },
+                ];
+                let separated = Separated::new(1, 1, plates).unwrap();
+                let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+                let swatch = Swatch { name: name.clone(), paint: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: true };
+                let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), swatches: vec![swatch.clone()], ..Default::default() };
+                let mut used = Used::default();
+                used.names.entry(Res::Image).or_default().insert("ink".into());
+                used.names.entry(Res::Swatch).or_default().insert(name.clone());
+                let mut d = Document::new(10.0, 10.0);
+                if conflict {
+                    d.swatches.push(Swatch { name: format!("{base} 3"), paint: Paint::solid(Color::BLACK), ..swatch.clone() });
+                    d.swatches.push(Swatch { name: unrelated.clone(), ..swatch.clone() });
+                    d.swatches.push(Swatch { name: overflow.clone(), ..swatch.clone() });
+                    d.swatches.push(Swatch { paint: Paint::solid(Color::BLACK), ..swatch });
+                }
+                let mut out = Imported::default();
+                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut out);
+                clip.import_images(&mut d, &used, false, &mut out).unwrap();
+                let pasted = d.images[&out.relink.renamed(Res::Image, "ink")].separated().unwrap();
+                let ink = &pasted.plates[0];
+                assert_eq!(ink.name != name, conflict);
+                assert!(ink.name.len() <= MAX_NAME);
+                assert_ne!(ink.name, occupied);
+                assert_ne!(ink.name, unrelated, "a nonnumeric suffix is not a numbered copy");
+                assert_ne!(ink.name, overflow, "an unrepresentable counter is not a generated copy");
+                assert!(d.swatch(&ink.name).is_some_and(|w| w.paint == Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+                assert_eq!(ink.data, [128]);
+                assert_eq!(pasted.plates[1], separated.plates[1]);
+                assert_eq!(blob.separated().unwrap().plates[0].name, name);
+                // Malformed numeric suffixes on otherwise tagged names stay unrelated.
+                if conflict && name.len() > MAX_NAME - 2 {
+                    let head = ink.name.rsplit_once(' ').unwrap().0;
+                    let tag = head.rsplit_once('~').unwrap().1;
+                    d.swatches.push(Swatch { name: format!("{head} ?"), ..clip.swatches[0].clone() });
+                    d.swatches.push(Swatch { name: format!("~{tag} {}", "9".repeat(30)), ..clip.swatches[0].clone() });
+                }
+                // A repeated paste reuses the same shortened swatch and rewritten image.
+                let (swatches, images) = (d.swatches.len(), d.images.len());
+                let mut repeated = Imported::default();
+                clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut repeated);
+                clip.import_images(&mut d, &used, false, &mut repeated).unwrap();
+                assert_eq!(repeated.relink.renamed(Res::Swatch, &name), ink.name);
+                assert_eq!(d.swatches.len(), swatches);
+                assert_eq!(d.images.len(), images);
+            }
+        }
+    }
+
+    /// A renamed plate that cannot round-trip must fail instead of silently losing its ink.
+    #[test]
+    fn pasted_separated_images_reject_unstorable_renames() {
+        let name = "S".repeat(MAX_NAME);
+        let separated = Separated::new(1, 1, vec![InkPlate { name: name.clone(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert(name.clone(), format!("{name} 2"));
+        let mut d = Document::new(10.0, 10.0);
+        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        assert!(error.to_string().contains("plate names cannot be stored"), "{error}");
+        assert!(d.images.is_empty());
+        assert_eq!(blob.separated().unwrap().plates[0].name, name);
+        let error = clip.import_images(&mut d, &used, true, &mut out).unwrap_err();
+        assert!(error.to_string().contains("plate names cannot be stored"), "{error}");
+        assert!(d.images.is_empty());
+    }
+    /// Renaming affects only the pasted plates; source samples and resolution survive.
+    #[test]
+    fn pasted_separated_images_relink_names_and_preserve_metadata() {
+        let separated = Separated::new(1, 1, vec![InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 0.5, 1.0));
+        let files = [vectorcraft_doc::separated::PlateFile {
+            name: "ink.plate".into(),
+            size: 7,
+            modified: 11,
+            hash: Some(vectorcraft_doc::links::hash_bytes(b"inkdata")),
+        }];
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff_clipped(&separated, Some((144.0, 288.0)), &files, Some(&path)).unwrap();
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert("SpotRed".into(), "SpotRed 2".into());
+        let mut d = Document::new(10.0, 10.0);
+        // A shared existing blob cannot be rewritten in place.
+        d.images.insert("ink".into(), blob.clone());
+        clip.import_images(&mut d, &used, true, &mut out).unwrap();
+        let key = out.relink.renamed(Res::Image, "ink");
+        let pasted = &d.images[&key];
+        assert_eq!(pasted.spot_plates()[0].0, "SpotRed 2");
+        assert_eq!(pasted.plate_files(), files);
+        assert_eq!(pasted.separated_clip(), Some(path));
+        assert_eq!(pasted.separated().unwrap().plates[0].data, separated.plates[0].data);
+        assert_eq!(vectorcraft_doc::ppi::resolution(&pasted.bytes), vectorcraft_doc::ppi::resolution(&blob.bytes));
+        assert_eq!(d.images["ink"], blob);
+        assert_eq!(blob.spot_plates()[0].0, "SpotRed");
+    }
+    /// Damaged samples with readable plate headers must not be pasted under stale ink names.
+    #[test]
+    fn pasted_separated_images_report_unreadable_samples() {
+        use std::io::Cursor;
+        use tiff::{decoder::Decoder, tags::Tag};
+        let separated = Separated::new(1, 1, vec![InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+        let mut decoder = Decoder::new(Cursor::new(blob.bytes.as_slice())).unwrap();
+        decoder.next_image().unwrap();
+        let offset = decoder.get_tag_u64_vec(Tag::StripOffsets).unwrap()[0] as usize;
+        let length = decoder.get_tag_u64_vec(Tag::StripByteCounts).unwrap()[0] as usize;
+        let mut bytes = (*blob.bytes).clone();
+        bytes[offset..offset + length].fill(0);
+        let broken = vectorcraft_doc::ImageBlob::new("image/tiff", bytes);
+        assert!(!broken.spot_plates().is_empty(), "readable ink header");
+        assert!(broken.separated().is_none(), "damaged sample stream");
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), broken)]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert("SpotRed".into(), "SpotRed 2".into());
+        let mut d = Document::new(10.0, 10.0);
+        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        assert!(error.to_string().contains("could not read image plates"), "{error}");
+        assert!(d.images.is_empty());
+    }
 }

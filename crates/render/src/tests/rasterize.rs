@@ -1,10 +1,10 @@
 //! Effect › Rasterize on the canvas: the art drawn as square pixels of the effect's resolution
 //! over its bounds and the room around them, on white or on nothing, its paths left as they are.
 
+use craft_geom::{Anchor, PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node};
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, shapes};
 
 use crate::*;
 
@@ -224,6 +224,80 @@ fn an_export_draws_the_image_with_the_effects_own_anti_aliasing() {
     assert!(partly > 10, "{partly} of 20");
 }
 
+/// A white square over 0..100 pt with a black bar over 40..60 pt on it, as a group with a Bitmap
+/// Rasterize effect at `ppi` on a transparent background, shows the bar in black and the white as
+/// nothing: in an image drawn on its own grid (72 ppi) and in one too large for it (2,400 ppi, 11
+/// million pixels), at zooms that make image pixels wider and narrower than a screen pixel, in a
+/// turned view and without anti-aliasing.
+#[test]
+fn a_transparent_bitmap_is_black_and_clear_on_the_canvas() {
+    for (ppi, anti_alias) in [(72, "art"), (72, "none"), (2400, "art"), (2400, "none")] {
+        let params = json!({"useDocumentResolution": false, "resolution": ppi, "colorModel": "bitmap", "antiAlias": anti_alias});
+        let mut d = doc(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), &[], 72.0);
+        let l = d.layers[0].id;
+        let square = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+        square.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+        let bar = shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 100.0));
+        let bar = Node::path(d.alloc_id(), bar, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut members = d.children_mut(Some(l)).map(std::mem::take).unwrap();
+        members.push(Arc::new(bar));
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(l), 0, group).unwrap();
+        // The views: upright at 50%, 100% and 4,000%, and turned 30° about the bar's center.
+        let turned = Affine::translate((100.0, 100.0)) * Affine::rotate(30f64.to_radians()) * Affine::translate((-50.0, -50.0));
+        let views = [
+            Affine::translate((75.0, 75.0)) * Affine::scale(0.5),
+            Affine::translate((50.0, 50.0)),
+            Affine::translate((100.0, 100.0)) * Affine::scale(40.0) * Affine::translate((-50.0, -50.0)),
+            Affine::translate((50.0, 100.0)) * Affine::scale(40.0) * Affine::translate((-40.0, -50.0)),
+            turned,
+        ];
+        for view in views {
+            let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+            let r = Renderer::new().render(&d, 200, 200, view, &opts);
+            let what = format!("{ppi} ppi, {anti_alias}, {view:?}");
+            assert!(r.pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]), "{what}: no white");
+            let to_doc = view.inverse();
+            // Away from the bar's edges, the pixels in it are black and the others clear.
+            for i in (0..200 * 200).step_by(7) {
+                let (x, y) = (i % 200, i / 200);
+                let p = to_doc * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let clear_of = |v: f64| (v - 40.0).abs().min((v - 60.0).abs()) > 3.0;
+                if clear_of(p.x) && (3.0..97.0).contains(&p.y) {
+                    let want = if (40.0..60.0).contains(&p.x) { 255 } else { 0 };
+                    assert_eq!(pixel(&r, x, y)[3], want, "{what}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A black line thinner than a screen pixel shows as a partly covered pixel in a Bitmap image on a
+/// transparent background whose pixels are smaller still.
+#[test]
+fn a_transparent_bitmap_keeps_thin_black_lines_on_the_canvas() {
+    for (ppi, size) in [(2400, 100.0), (2400, 40.0)] {
+        let params = json!({"useDocumentResolution": false, "resolution": ppi, "colorModel": "bitmap"});
+        let mut d = doc(shapes::rectangle(Rect::new(20.25, 0.0, 20.5, size)), &[], 72.0);
+        let l = d.layers[0].id;
+        let line = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+        line.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        // A hairline at the far side makes the group `size` points wide.
+        let mut far = line.clone();
+        far.id = d.alloc_id();
+        let NodeKind::Path { path, .. } = &mut far.kind else { panic!("a path") };
+        *path = shapes::rectangle(Rect::new(size - 0.25, 0.0, size, size));
+        let mut members = d.children_mut(Some(l)).map(std::mem::take).unwrap();
+        members.push(Arc::new(far));
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(Some(l), 0, group).unwrap();
+        let [r, g, b, a] = pixel(&draw(&d, 1.0, 100), 20, 20);
+        assert!([r, g, b] == [0, 0, 0] && (40..=90).contains(&a), "{size} pt: {:?}", [r, g, b, a]);
+    }
+}
+
 #[test]
 fn rasterize_without_anti_aliasing_has_hard_edges_at_any_zoom() {
     let fx = [("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "none"}))];
@@ -420,4 +494,197 @@ fn rasterize_fills_its_area_on_white_and_add_around_grows_it() {
     });
     let stroked = draw(&stroked, 10.0, 400);
     assert_eq!((pixel(&stroked, 96, 105), pixel(&stroked, 93, 105)[3]), ([255; 4], 0));
+}
+
+/// Rasterize params for hard-edged pixels a point wide, with `more`.
+fn hard(more: Value) -> Value {
+    let mut p = json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "none"});
+    if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+        p.extend(more.clone());
+    }
+    p
+}
+
+/// A Transform effect after Rasterize enlarges the image it is given: each of the image's pixels
+/// is drawn twice as wide, and so is the room around the art.
+#[test]
+fn rasterize_then_scale_uses_the_pretransform_pixels() {
+    for strokes in [false, true] {
+        let scale = ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": strokes}));
+        let r = draw(&doc(triangle(), &[("rasterize", hard(json!({}))), scale.clone()], 72.0), 10.0, 400);
+        // The 20 × 20 pixels of the image over 10..30 pt, each 2 pt wide over 0..40 pt.
+        assert!(squares_are_flat(&r, 0, 20, 20), "Scale Strokes & Effects {strokes}");
+        assert_eq!((pixel(&r, 10, 10), pixel(&r, 390, 390)[3]), ([255, 0, 0, 255], 0), "Scale Strokes & Effects {strokes}");
+        // 2 pt of white around the art becomes 4 pt: from -4 pt.
+        let framed = doc(triangle(), &[("rasterize", hard(json!({"background": "white", "addAround": 2}))), scale], 72.0);
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let r = Renderer::new().render(&framed, 600, 600, Affine::translate((100.0, 100.0)) * Affine::scale(10.0), &opts);
+        assert_eq!((pixel(&r, 65, 300), pixel(&r, 55, 300)[3]), ([255; 4], 0), "Scale Strokes & Effects {strokes}");
+        // It is measured where it is drawn: the image over the 10..30 pt art and 2 pt around it,
+        // twice as wide about its center.
+        let n = framed.layers[0].children().unwrap()[0].clone();
+        let b = crate::drawn_bounds(&framed, &n).unwrap();
+        assert!((b.x0 + 4.0).abs() < 1e-9 && (b.x1 - 44.0).abs() < 1e-9, "{b:?}");
+        assert!(crate::painted_bounds(&framed, &n).is_some_and(|p| p.x0 <= -4.0 && p.x1 >= 44.0));
+    }
+}
+
+/// A Transform effect after Rasterize turns, reflects or stretches the image it is given, its pixel
+/// grid included: the canvas draws what the art before the Transform effect draws, moved by the
+/// effect's map.
+#[test]
+fn rasterize_then_rotate_and_reflect_moves_the_pixel_grid() {
+    let about = |m: Affine| Affine::translate((20.0, 20.0)) * m * Affine::translate((-20.0, -20.0));
+    let cases = [
+        (json!({"rotate": 30}), about(Affine::rotate(-30f64.to_radians()))),
+        (json!({"reflectX": true}), about(Affine::scale_non_uniform(-1.0, 1.0))),
+        (json!({"scaleH": 200, "scaleV": 100}), about(Affine::scale_non_uniform(2.0, 1.0))),
+    ];
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let before = doc(triangle(), &[("rasterize", hard(json!({"background": "white", "addAround": 1})))], 72.0);
+    for (params, map) in cases {
+        let fx = [("rasterize", hard(json!({"background": "white", "addAround": 1}))), ("distort.transform", params.clone())];
+        let r = draw(&doc(triangle(), &fx, 72.0), 10.0, 400);
+        let want = Renderer::new().render(&before, 400, 400, Affine::scale(10.0) * map, &opts);
+        let off = r.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{params}");
+    }
+    // Twice as wide: each pixel 20 × 10 device pixels.
+    let r = draw(&doc(triangle(), &[("rasterize", hard(json!({}))), ("distort.transform", json!({"scaleH": 200, "scaleV": 100}))], 72.0), 10.0, 400);
+    let flat = (0..20 * 20).all(|k| {
+        let (x0, y0) = ((k % 20) * 20, 100 + (k / 20) * 10);
+        (0..200).all(|i| pixel(&r, x0 + i % 20, y0 + i / 20) == pixel(&r, x0, y0))
+    });
+    assert!(flat);
+}
+
+/// A Transform effect that scales the image to nothing leaves nothing to draw or measure.
+#[test]
+fn rasterize_then_nonuniform_scale_and_zero_scale_are_bounded() {
+    let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"scaleH": 0, "scaleV": 100}))];
+    let d = doc(triangle(), &fx, 72.0);
+    let r = draw(&d, 10.0, 400);
+    assert!(r.pixels.chunks(4).all(|p| p[3] == 0));
+    let n = d.layers[0].children().unwrap()[0].clone();
+    assert_eq!(crate::drawn_bounds(&d, &n), None);
+    // A huge scale enlarges where the image is drawn, not the image: 20 × 20 pixels still.
+    let fx = [("rasterize", hard(json!({}))), ("distort.transform", json!({"scaleH": 10000, "scaleV": 10000}))];
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let before = drawn();
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let r = Renderer::new().render(&doc(triangle(), &fx, 72.0), 100, 100, Affine::translate((500.0, 500.0)), &opts);
+    assert_eq!(drawn() - before, 1);
+    // The view, around -450 pt, lies inside the image's pixel at 15..16 pt, drawn 100 pt wide
+    // about the art's center at 20 pt.
+    assert_eq!(pixel(&r, 50, 50), [255, 0, 0, 255]);
+}
+
+/// A hidden Transform effect, or one with Transform Objects off, leaves the image where it is.
+#[test]
+fn rasterize_before_a_hidden_transform_keeps_its_image() {
+    let plain = draw(&doc(triangle(), &[("rasterize", hard(json!({})))], 72.0), 10.0, 400);
+    let off =
+        draw(&doc(triangle(), &[("rasterize", hard(json!({}))), ("distort.transform", json!({"scaleH": 200, "objects": false}))], 72.0), 10.0, 400);
+    assert!(plain.pixels == off.pixels);
+    let mut hidden = doc(triangle(), &[("rasterize", hard(json!({}))), ("distort.transform", json!({"scaleH": 200}))], 72.0);
+    let l = hidden.layers[0].id;
+    Arc::make_mut(&mut hidden.children_mut(Some(l)).unwrap()[0]).appearance.effects[1].visible = false;
+    assert!(plain.pixels == draw(&hidden, 10.0, 400).pixels);
+}
+
+/// Red triangles ([`triangle`]), one for each list of effects in `each`, the first lowest, in a
+/// document whose raster effects resolution is 72 ppi.
+fn stacked(each: &[Vec<(&str, Value)>]) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 72.0;
+    let l = d.layers[0].id;
+    for (i, fx) in each.iter().enumerate() {
+        let mut n = Node::path(d.alloc_id(), triangle(), Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        d.insert(Some(l), i, n).unwrap();
+    }
+    d
+}
+
+/// Each copy a Transform effect after Rasterize makes carries the image made before it: the canvas
+/// draws the same pixels as one object moved once for each copy, the last copy lowest and the
+/// original on top, turned with each copy's map, the pixel grid and the white room around the art
+/// included. The image is made once for all of them, and the drawn bounds take in every copy.
+#[test]
+fn rasterize_then_copying_transform_places_the_image_on_each_copy() {
+    let raster = ("rasterize", hard(json!({"background": "white", "addAround": 1})));
+    let moved = |params: Value| vec![raster.clone(), ("distort.transform", params)];
+    let cases = [
+        (json!({"moveH": 30, "copies": 2}), [json!({"moveH": 60}), json!({"moveH": 30})]),
+        // Overlapping copies: the white room of the original covers the copies below it.
+        (json!({"rotate": 90, "copies": 2}), [json!({"rotate": 180}), json!({"rotate": 90})]),
+        (json!({"reflectX": true, "copies": 2}), [json!({}), json!({"reflectX": true})]),
+    ];
+    for (params, [lowest, middle]) in cases {
+        let copied = doc(triangle(), &moved(params.clone()), 72.0);
+        let want = stacked(&[moved(lowest), moved(middle), vec![raster.clone()]]);
+        let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+        let before = drawn();
+        let r = draw(&copied, 4.0, 400);
+        assert_eq!(drawn() - before, 1, "{params}: one image for the three placements");
+        let w = draw(&want, 4.0, 400);
+        let off = r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{params}");
+        assert!(r.pixels.chunks(4).any(|p| p[3] > 0), "{params}");
+        let n = copied.layers[0].children().unwrap()[0].clone();
+        let b = crate::drawn_bounds(&copied, &n).unwrap();
+        let want_b = want.layers[0].children().unwrap().iter().filter_map(|c| crate::drawn_bounds(&want, c)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(
+            [b.x0 - want_b.x0, b.y0 - want_b.y0, b.x1 - want_b.x1, b.y1 - want_b.y1].iter().all(|d| d.abs() < 1e-6),
+            "{params}: {b:?} {want_b:?}"
+        );
+    }
+    // Three placements 30 pt apart, each the 20 pt art and 1 pt of white around it: 9..91 pt.
+    let copied = doc(triangle(), &moved(json!({"moveH": 30, "copies": 2})), 72.0);
+    let n = copied.layers[0].children().unwrap()[0].clone();
+    let b = crate::drawn_bounds(&copied, &n).unwrap();
+    assert!((b.x0 - 9.0).abs() < 1e-9 && (b.x1 - 91.0).abs() < 1e-9 && (b.y0 - 9.0).abs() < 1e-9 && (b.y1 - 31.0).abs() < 1e-9, "{b:?}");
+    // A renderer that keeps the placements' rasters draws the next frame without making the image.
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let rotated = doc(triangle(), &moved(json!({"rotate": 90, "copies": 2})), 72.0);
+    let first = renderer.render(&rotated, 400, 400, Affine::scale(4.0), &opts);
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let before = drawn();
+    let again = renderer.render(&rotated, 400, 400, Affine::scale(4.0), &opts);
+    assert_eq!(drawn() - before, 0);
+    assert!(first.pixels == again.pixels);
+}
+
+/// A shadow listed between Rasterize and a Transform effect with copies paints around each
+/// placement of the image, as it does around one object moved once for each copy, and the image
+/// is still made once for all the placements.
+#[test]
+fn rasterize_then_shadow_then_copying_transform_makes_the_image_once() {
+    let raster = ("rasterize", hard(json!({"background": "white", "addAround": 1})));
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 0, "color": "#0000ff"}));
+    let moved = |params: Value| vec![raster.clone(), shadow.clone(), ("distort.transform", params)];
+    let copied = doc(triangle(), &moved(json!({"moveH": 30, "copies": 2})), 72.0);
+    let want = stacked(&[moved(json!({"moveH": 60})), moved(json!({"moveH": 30})), vec![raster.clone(), shadow.clone()]]);
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let before = drawn();
+    let r = draw(&copied, 4.0, 400);
+    assert_eq!(drawn() - before, 1, "one image for the three placements");
+    let w = draw(&want, 4.0, 400);
+    let off = r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    assert_eq!(off, 0);
+    assert!(r.pixels.chunks(4).any(|p| p[2] > 200 && p[0] < 50 && p[3] > 200), "the shadow is drawn");
+}
+
+/// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
+/// measure; the original, which the effect leaves where it is, is still drawn and measured.
+#[test]
+fn rasterize_then_copies_scaled_to_nothing_are_left_out() {
+    let raster = ("rasterize", hard(json!({"background": "white"})));
+    let d = doc(triangle(), &[raster.clone(), ("distort.transform", json!({"scaleH": 0, "copies": 3}))], 72.0);
+    let plain = doc(triangle(), &[raster], 72.0);
+    assert!(draw(&d, 10.0, 400).pixels == draw(&plain, 10.0, 400).pixels);
+    let bounds = |d: &Document| crate::drawn_bounds(d, &d.layers[0].children().unwrap()[0]);
+    assert_eq!(bounds(&d), bounds(&plain));
+    assert!(bounds(&d).is_some());
 }

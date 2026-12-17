@@ -20,19 +20,42 @@ pub(crate) fn has_fx(n: &Node) -> bool {
 /// Does `n` carry visible object-level effects that only apply through its art (type, images,
 /// symbol instances, live objects; Crop Marks and colour adjustments on anything), is it type with
 /// a geometry effect on a fill or stroke of its own or an image with a fill or stroke of its own
-/// that paints a shape ([`effects::has_item_geometry`]), is it a path whose Transform effect copies
-/// it with a gradient or changes its fills and strokes ([`effects::has_transform_art`]), or is it a
-/// group or layer with an appearance of its own (see [`Renderer::draw_object_fx`])?
+/// that paints a shape ([`effects::has_item_geometry`]), a symbol instance whose active fill or
+/// stroke has a raster effect ([`effects::has_instance_row_raster`]), is it a path whose Transform
+/// effect copies it with a gradient or changes its fills and strokes ([`effects::has_transform_art`]),
+/// or is it a group or layer with an appearance of its own (see [`Renderer::draw_object_fx`])?
 pub(crate) fn has_object_fx(n: &Node) -> bool {
+    object_fx(n, true)
+}
+
+/// The alternate-art dispatches other than a group or layer's own container appearance.
+pub(super) fn has_non_container_art_fx(n: &Node) -> bool {
+    object_fx(n, false)
+}
+
+fn object_fx(n: &Node, containers: bool) -> bool {
     (effects::needs_outline(n) && (visible(&n.appearance.effects) || n.projection().is_some()))
         || effects::has_item_geometry(n)
+        || effects::has_instance_row_raster(n)
         || effects::has_transform_art(n)
-        || effects::has_container_appearance(n)
+        || (containers && effects::has_container_appearance(n))
         || effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
         || effects::has_adjustment(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
+}
+
+/// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
+/// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
+/// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
+/// raster effects paints through art made from `n` rather than on its path.
+pub fn casts_alone(n: &Node, rows: usize) -> bool {
+    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::outer_effects(n).len() != n.appearance.effects.len() {
+        return false;
+    }
+    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
+    on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?
@@ -54,13 +77,17 @@ pub(super) fn evaluates_live(n: &Node) -> bool {
 /// through live objects it evaluates? It can when `n` holds type (laid out in the fonts installed),
 /// a symbol instance (made from its symbol's art), an object with a 3D effect or a color
 /// adjustment (shaded or recolored through the color settings), one with Vector Halftone (its
-/// dots sampled from everything it draws), or one with a live-effect plug-in that paints its pieces
-/// (drawn only while the swatches and patterns they name are in the document), in it or in the
-/// opacity masks of the objects in it.
+/// dots sampled from everything it draws), one with a live-effect plug-in that paints its pieces
+/// (drawn only while the swatches and patterns they name are in the document), or an image with a
+/// fill or stroke that follows the outline of its pixels ([`effects::follows_image_pixels`]: the
+/// document's pixels for it can change), or a placed document (its file read, or in some Outline
+/// frames its crossed box, [`vectorcraft_doc::placed_document::Crossed`]), in it or in the opacity
+/// masks of the objects in it.
 pub(super) fn reads_outside(n: &Node) -> bool {
     let mut reads = false;
     n.walk(&mut |c| {
-        reads |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+        reads |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+            || effects::follows_image_pixels(c)
             || effects::has_revolve(c)
             || effects::has_solid(c)
             || effects::has_adjustment(c)
@@ -77,8 +104,9 @@ pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node, rfx: &[RasterFx]
     rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))).then(|| drawn_bounds(symbols, n)).flatten()
 }
 
-/// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset).
+/// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact
+/// frame ([`Frame::exact_pans`]).
 pub(super) fn shifted<'a>(f: &Frame<'a>, dx: f64, dy: f64) -> Frame<'a> {
     let moved = Affine::translate((dx, dy));
-    Frame { view: f.view * moved, visible: f.visible - Vec2::new(dx, dy), output: f.output * moved, ..*f }
+    Frame { exact_pans: true, view: f.view * moved, visible: f.visible - Vec2::new(dx, dy), output: f.output * moved, ..*f }
 }

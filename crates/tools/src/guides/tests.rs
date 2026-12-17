@@ -2,6 +2,32 @@ use super::*;
 use crate::testutil::*;
 
 #[test]
+fn diagonal_angle_guides_mark_both_edges_even_in_reverse_direction() {
+    let (mut doc, _) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let fixed = (Point::new(100.0, 130.0), Point::new(180.0, 170.0));
+    let mut path = BezPath::new();
+    path.move_to(fixed.0);
+    path.line_to(fixed.1);
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), 1, Node::path(id, craft_geom::PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let selection = Selection::default();
+    let appearance = paint();
+    let context = cx(&doc, &selection, &appearance);
+    let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
+    let (a, b) = (Point::new(340.0, 275.0), Point::new(270.0, 240.0));
+    let (_, markings) = targets.parallel_edge(&context, a, b).unwrap();
+    assert!(matches!(markings[0], Overlay::Line { a: start, b: end, .. } if (start, end) == (a, b)));
+    assert!(matches!(markings[1], Overlay::Line { a, b, color, .. } if (a, b) == fixed && color == context.smart_guide_color));
+    assert!(targets.parallel_edge(&context, a, b + Vec2::new(0.0, 12.0)).is_none());
+
+    let excluded = Targets::for_drawing(&doc, &[id], None, None);
+    assert!(excluded.parallel_edge(&context, a, b).is_none(), "snap-only segments of the active path are excluded");
+    let hidden = ToolContext { alignment_guides: false, ..context };
+    assert!(targets.parallel_edge(&hidden, a, b).is_none());
+}
+
+#[test]
 fn artboard_bleed_is_a_target() {
     let (mut d, _) = doc_with_rect();
     let t = Targets::collect(&d, &[], None);
@@ -9,6 +35,40 @@ fn artboard_bleed_is_a_target() {
     d.setup.bleed = [10.0; 4];
     let t = Targets::collect(&d, &[], None);
     assert_eq!(t.snap_point(Point::new(512.0, 300.0), 4.0).0.x, 510.0);
+}
+
+/// #8531: when a document has more anchors than the targets gather, the object drawn last, in
+/// front, still gives its anchors, edges and centre, for a ruler guide, a moved selection and a
+/// drawn point, while the anchors stay capped.
+#[test]
+fn the_topmost_object_keeps_its_targets_past_the_anchor_budget() {
+    let (d, rect) = doc_with_rect_over_many_anchors();
+    let t = Targets::collect(&d, &[], None);
+    let anchors: Vec<Point> = t.points.iter().filter(|(_, k)| *k == Kind::Anchor).map(|(p, _)| *p).collect();
+    let in_doc: usize = d.layers[0]
+        .children()
+        .into_iter()
+        .flatten()
+        .map(|n| match &n.kind {
+            NodeKind::Path { path, .. } => path.anchors().count(),
+            _ => 0,
+        })
+        .sum();
+    assert!(anchors.len() < in_doc, "the anchors stay capped");
+    assert!(anchors.contains(&Point::new(400.0, 300.0)), "the rectangle's corner");
+    assert_eq!(t.snap_guide(false, 301.0, 4.0).0, 300.0, "the bottom edge");
+    assert_eq!(t.snap_guide(true, 398.0, 4.0).0, 400.0, "the right edge");
+    let (p, ov) = t.snap_point(Point::new(302.0, 201.0), 4.0);
+    assert_eq!(p, Point::new(300.0, 200.0));
+    assert!(matches!(&ov[0], Overlay::Label { text, .. } if text == "center"), "{ov:?}");
+    // A box moved next to it lines up with its top edge.
+    let other = Targets::collect(&d, &[rect], None);
+    let (s, pt) = (Selection::default(), paint());
+    let moving = Targets::for_move(&cx(&d, &s, &pt), &[]);
+    assert_eq!(moving.snap_rect(Rect::new(420.0, 102.0, 450.0, 130.0), 4.0).0.y, -2.0);
+    assert_eq!(other.snap_rect(Rect::new(420.0, 102.0, 450.0, 130.0), 4.0).0.y, 0.0, "without the rectangle, nothing near");
+    let drawn = Targets::for_drawing(&d, &[], None, None);
+    assert_eq!(drawn.snap_point(Point::new(450.0, 298.0), 4.0).0.y, 300.0);
 }
 
 #[test]
@@ -74,7 +134,7 @@ fn scale_snap_lands_the_moved_edges_on_targets() {
     assert_eq!(nr, Rect::new(250.0, 100.0, 330.0, 200.0));
     assert_eq!(lines(&ov), 1);
     // Proportional: the snapped axis carries the other one.
-    let (nr, _) = snap(Handle::BottomRight, Point::new(340.0, 198.0), true, false);
+    let (nr, _) = snap(Handle::BottomRight, Point::new(347.0, 198.0), true, false);
     assert_eq!(nr, Rect::new(250.0, 100.0, 350.0, 200.0));
     // From the centre the dragged edge still lands on the target.
     let (nr, _) = snap(Handle::Bottom, Point::new(275.0, 198.0), false, true);
@@ -98,8 +158,7 @@ fn scale_snap_lands_the_handle_on_anchors() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     // A triangle whose apex (320, 400) lines up with none of the edges or centres on x.
-    let tri =
-        vectorcraft_geom::PathData::single(SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(380.0, 300.0), Point::new(320.0, 400.0)], true));
+    let tri = craft_geom::PathData::single(SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(380.0, 300.0), Point::new(320.0, 400.0)], true));
     d.insert(Some(l), 1, Node::path(id, tri, Appearance::default_art())).unwrap();
     let t = Targets::collect(&d, &[], None);
     let snap = |r: Rect, h: Handle, p: Point, shift: bool| {
@@ -136,7 +195,7 @@ fn spacing_guides_space_a_moved_selection_evenly() {
         Rect::new(400.0, 80.0, 440.0, 110.0),
     ] {
         let id = d.alloc_id();
-        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Default::default())).unwrap();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Default::default())).unwrap();
     }
     let (s, p) = (Selection::default(), paint());
     let lines = |ov: &[Overlay]| ov.iter().filter(|o| matches!(o, Overlay::Line { color, .. } if *color == MAGENTA)).count();
@@ -150,7 +209,7 @@ fn spacing_guides_space_a_moved_selection_evenly() {
     // Halfway between B and a box at 220–260: 50 either side.
     let mut wide = d.clone();
     let id = wide.alloc_id();
-    wide.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(220.0, 300.0, 260.0, 340.0)), Default::default())).unwrap();
+    wide.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(Rect::new(220.0, 300.0, 260.0, 340.0)), Default::default())).unwrap();
     let (dv, ov) = Targets::for_move(&cx(&wide, &s, &p), &s.objects).snap_rect(Rect::new(148.0, 305.0, 188.0, 345.0), 4.0);
     assert_eq!(dv, Vec2::new(2.0, 0.0));
     assert!(lines(&ov) >= 6, "{ov:?}");
@@ -177,11 +236,11 @@ fn spacing_guides_resize_snaps_the_moving_edge_to_equal_gaps() {
     let l = d.layers[0].id;
     for r in [Rect::new(20.0, 300.0, 60.0, 340.0), Rect::new(80.0, 300.0, 120.0, 340.0)] {
         let id = d.alloc_id();
-        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
     }
     let r = Rect::new(141.0, 305.0, 181.0, 345.0);
     let id = d.alloc_id();
-    d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
     let s = Selection { objects: vec![id], ..Default::default() };
     let t = Targets::for_scale(&cx(&d, &s, &paint()));
     let (a, ov) = t.snap_scale(
@@ -288,7 +347,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     use vectorcraft_doc::{Appearance, Node};
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
-    let square = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
+    let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
     let mut inner = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     inner.visible = false;
     let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
@@ -322,12 +381,8 @@ fn dragged_end_of_a_slanted_line_keeps_to_its_extension() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     // From (300, 400) up to (380, 340): along (4, -3), about 37° up.
-    d.insert(
-        Some(l),
-        1,
-        Node::path(id, vectorcraft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0)), Appearance::default_art()),
-    )
-    .unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0)), Appearance::default_art()))
+        .unwrap();
     let (mut s, p) = (Selection::default(), paint());
     s.set([id]);
     s.anchors.insert(id, [(0, 1)].into_iter().collect());
@@ -342,7 +397,7 @@ fn dragged_end_of_a_slanted_line_keeps_to_its_extension() {
     // so neither keeps to the extension of its segment.
     let id = d.alloc_id();
     let bent =
-        vectorcraft_geom::PathData::single(SubPath::polyline(&[Point::new(250.0, 450.0), Point::new(300.0, 400.0), Point::new(380.0, 340.0)], false));
+        craft_geom::PathData::single(SubPath::polyline(&[Point::new(250.0, 450.0), Point::new(300.0, 400.0), Point::new(380.0, 340.0)], false));
     d.insert(Some(l), 1, Node::path(id, bent, Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.set([id]);
@@ -359,12 +414,8 @@ fn a_nearly_level_segment_still_lines_up_with_its_other_end() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    d.insert(
-        Some(l),
-        1,
-        Node::path(id, vectorcraft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(300.0, 301.0)), Appearance::default_art()),
-    )
-    .unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(300.0, 301.0)), Appearance::default_art()))
+        .unwrap();
     let (mut s, p) = (Selection::default(), paint());
     s.set([id]);
     s.anchors.insert(id, [(0, 1)].into_iter().collect());
@@ -432,8 +483,8 @@ fn drawn_points_land_on_anchors_paths_alignments_and_construction_guides() {
 /// where two ruler guides cross, labelled "intersect"; an anchor nearby still wins.
 #[test]
 fn drawn_points_land_on_intersections() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     // A slanted line through the rect's top side (y = 100) at x = 150, and a circle across its
@@ -475,7 +526,7 @@ fn perpendicular_snapping_rejects_a_curved_target() {
         1,
         vectorcraft_doc::Node::path(
             id,
-            vectorcraft_geom::shapes::ellipse(Rect::new(450.0, 450.0, 550.0, 550.0)),
+            craft_geom::shapes::ellipse(Rect::new(450.0, 450.0, 550.0, 550.0)),
             vectorcraft_doc::Appearance::default_art(),
         ),
     )
@@ -490,8 +541,8 @@ fn perpendicular_snapping_rejects_a_curved_target() {
 /// result is the same each time and survives non-finite input.
 #[test]
 fn drawn_lines_land_perpendicular_to_segments_and_tangent_to_curves() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
@@ -535,11 +586,65 @@ fn drawn_lines_land_perpendicular_to_segments_and_tangent_to_curves() {
     }
 }
 
+/// A touch point that falls exactly on one of the samples `touch_params` takes (t = k / 24) is
+/// found, once: the foot of the perpendicular from above a segment's middle, and the tangent
+/// point of a line drawn from a free point to a circle (#7846). A line to an oval lands tangent
+/// between samples, as before.
+#[test]
+fn touch_points_exactly_on_a_sample_are_found() {
+    use super::snap::touch_params;
+    use craft_geom::kurbo::{CubicBez, Line, ParamCurve};
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Node};
+    // (50, 40) above the segment (0, 0) to (100, 0): the foot is (50, 0), at t = 0.5 = 12 / 24.
+    let flat = PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)));
+    assert_eq!(touch_params(&flat, Point::new(50.0, 40.0), true), [0.5]);
+    assert_eq!(touch_params(&flat, Point::new(30.0, 40.0), true).len(), 1, "between samples, as before");
+    assert!(touch_params(&flat, Point::new(0.0, 40.0), true).is_empty(), "the ends stay out");
+    assert!(touch_params(&flat, Point::new(100.0, 40.0), true).is_empty(), "the ends stay out");
+    // From a point on the segment itself there is no line to be square.
+    assert!(touch_params(&flat, Point::new(50.0, 0.0), true).is_empty());
+    // A straight cubic seen from its own line runs along that line everywhere: no touch point.
+    let straight = PathSeg::Cubic(CubicBez::new((0.0, 0.0), (30.0, 0.0), (70.0, 0.0), (100.0, 0.0)));
+    assert!(touch_params(&straight, Point::new(-50.0, 0.0), false).is_empty());
+    // y = 400 (t - 0.5)^3 has its inflection at t = 0.5, and the tangent there (the x axis)
+    // touches zero without a change of sign; seen from (-100, 0) it is still found.
+    let wave = PathSeg::Cubic(CubicBez::new((0.0, -50.0), (100.0 / 3.0, 50.0), (200.0 / 3.0, -50.0), (100.0, 50.0)));
+    assert_eq!(touch_params(&wave, Point::new(-100.0, 0.0), false), [0.5]);
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let circle = shapes::ellipse(Rect::new(450.0, 450.0, 550.0, 550.0));
+    // The middle of the lower right quarter, and a point on the circle's tangent there.
+    let quarter = PathSeg::Cubic(circle.subpaths[0].segment(2));
+    let mid = quarter.eval(0.5);
+    let from = mid + Vec2::new(-64.0, 64.0);
+    assert!(((mid - Point::new(500.0, 500.0)).hypot() - 50.0).abs() < 0.1, "{mid:?}");
+    assert_eq!(touch_params(&quarter, from, false), [0.5]);
+    d.insert(Some(l), 1, Node::path(id, circle, Appearance::default_art())).unwrap();
+    // An oval (centre (500, 300), 100 by 50) seen from (300, 300): the tangent points are at
+    // x = 450, y = 300 -/+ 25 * sqrt(3), between samples.
+    let oval = d.alloc_id();
+    d.insert(Some(l), 2, Node::path(oval, shapes::ellipse(Rect::new(400.0, 250.0, 600.0, 350.0)), Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let leave = Leave::segment(&c, from, false);
+    let (q, ov) = PointSnap::new(&c, || Targets::for_drawing(&d, &[], None, None)).snap_from(&c, mid + Vec2::new(1.5, 1.0), Some(&leave));
+    assert_eq!(labels(&ov), ["tangent"]);
+    assert!((q - mid).hypot() < 1e-9, "{q:?} {mid:?}");
+    assert_eq!(lines(&ov), vec![(from, q)]);
+    let start = Point::new(300.0, 300.0);
+    let leave = Leave::segment(&c, start, false);
+    let (q, ov) = PointSnap::new(&c, || Targets::for_drawing(&d, &[], None, None)).snap_from(&c, Point::new(452.0, 259.0), Some(&leave));
+    assert_eq!(labels(&ov), ["tangent"]);
+    assert!((q - Point::new(450.0, 300.0 - 25.0 * 3f64.sqrt())).hypot() < 0.2, "{q:?}");
+}
+
 /// A box dragged from a corner (Rectangle, Ellipse, ...) never snaps square to a segment, and
 /// a busy spot does not hide the contact: every segment in reach is tried.
 #[test]
 fn contact_snaps_only_for_segments_and_in_busy_spots() {
-    use vectorcraft_geom::kurbo::Line;
+    use craft_geom::kurbo::Line;
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -582,10 +687,8 @@ fn bisection_finds_what_a_scan_finds() {
     let l = d.layers[0].id;
     for i in 0..60 {
         let (x, y) = ((i * 37 % 450) as f64, (i * 53 % 430) as f64);
-        let tri = vectorcraft_geom::PathData::single(SubPath::polyline(
-            &[Point::new(x, y), Point::new(x + 13.0, y + 3.0), Point::new(x + 5.0, y + 17.0)],
-            true,
-        ));
+        let tri =
+            craft_geom::PathData::single(SubPath::polyline(&[Point::new(x, y), Point::new(x + 13.0, y + 3.0), Point::new(x + 5.0, y + 17.0)], true));
         let n = d.alloc_id();
         d.insert(Some(l), 1, Node::path(n, tri, Appearance::default_art())).unwrap();
     }
@@ -628,8 +731,8 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
 }
 
-/// A drawing tool's snapper reuses its targets while hovering over the same document state, and
-/// gathers them again when it changes, and on every press.
+/// A drawing tool's snapper reuses its targets while hovering and pressing over the same document
+/// state, and gathers them again when it changes.
 #[test]
 fn draw_snap_gathers_once_per_document_state() {
     let (d, _) = doc_with_rect();
@@ -640,17 +743,19 @@ fn draw_snap_gathers_once_per_document_state() {
     let c = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
-    // The same revision: the targets are the ones gathered (the document isn't read again).
+    // The same revision: the targets are the ones gathered (the document isn't read again), for
+    // a hover and for the press after it.
     let c = ToolContext { revision: (1, 1), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
-    // A new revision, or a press, reads it.
+    assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
+    // A new revision reads it, for a hover and for a press.
     let c = ToolContext { revision: (1, 2), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), at);
     assert!(snap.guides().is_empty());
-    let c = ToolContext { revision: (1, 2), ..cx(&d, &s, &p) };
+    let c = ToolContext { revision: (1, 3), ..cx(&d, &s, &p) };
     assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
     // The drag keeps what the press gathered, though the document now shows its preview.
-    let c = ToolContext { revision: (1, 3), ..cx(&empty, &s, &p) };
+    let c = ToolContext { revision: (1, 4), ..cx(&empty, &s, &p) };
     assert_eq!(snap.drag(&c, at, None), Point::new(200.0, 200.0));
     snap.clear();
     assert!(snap.guides().is_empty());
@@ -659,6 +764,122 @@ fn draw_snap_gathers_once_per_document_state() {
     let from = Leave::segment(&c, Point::ZERO, true);
     let q = snap.press(&c, Point::new(31.0, 2.0), &[], Some(&from));
     assert!((q.y - 0.0).abs() < 1e-9, "{q:?}");
+}
+
+#[test]
+fn grid_feedback_marks_reached_axes_and_the_alignment_switch_only_hides_the_marks() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let point = Point::new(39.0, 57.0);
+    let (snapped, marks) = snap_draw(&c, point, &[]);
+    assert_eq!(snapped, Point::new(40.0, 60.0));
+    assert_eq!(marks.len(), 2);
+    assert!(matches!(&marks[0], Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0));
+    assert!(matches!(&marks[1], Overlay::GridSnapGuide { a, b, .. } if a.y == 60.0 && b.y == 60.0));
+    let one_axis = snap::grid_snap_guides(&c, [Point::new(40.0, 61.0)]);
+    assert!(matches!(one_axis.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
+    let off = ToolContext { alignment_guides: false, ..c };
+    assert_eq!(snap_draw(&off, point, &[]), (snapped, vec![]));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let (snapped, marks) = snap_draw(&near, Point::new(39.0, 52.0), &[]);
+    assert_eq!(snapped, Point::new(40.0, 52.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
+}
+
+#[test]
+fn a_long_grid_snapped_edge_marks_the_visible_area_near_the_drag() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, -5000.0, 241.0, 5001.0), Point::new(82.0, 403.0));
+    assert!(
+        marks.iter().any(|mark| { matches!(mark, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0 && a.y < 403.0 && b.y > 403.0) })
+    );
+}
+
+#[test]
+fn a_vertical_path_resize_marks_the_horizontal_gridline_only() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let bounds = OrientedBox { rect: Rect::new(41.0, 0.0, 41.0, 15.0), angle: 0.0 };
+    let scale = Affine::scale_non_uniform(1.0, 1.25);
+    let (snapped, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::Bottom, scale, false, false);
+    assert!(((snapped * Handle::Bottom.pos(bounds.rect)).y - 20.0).abs() < 1e-8);
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.y == 20.0 && b.y == 20.0 && a.x < b.x));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let between = Affine::scale_non_uniform(1.0, 2.0);
+    assert_eq!(
+        PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Bottom, between, false, false),
+        (between, vec![]),
+        "an edge outside the snap tolerance stays between gridlines without a mark"
+    );
+}
+
+#[test]
+fn a_proportional_resize_marks_both_moving_axes_at_a_grid_intersection() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let snap = PointSnap::scaling(&c, Targets::default);
+    for height in [20.0, 18.0] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 20.0, height), angle: 0.0 };
+        let (scale, marks) = snap.snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(1.97), true, false);
+        let corner = scale * Handle::BottomRight.pos(bounds.rect);
+        assert!((corner.x - 40.0).abs() < 1e-8 && (corner.y - 2.0 * height).abs() < 1e-8, "{corner:?}");
+        assert!(marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0)));
+        assert_eq!(
+            marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.y == 40.0 && b.y == 40.0)),
+            height == 20.0,
+            "only a corner that lands at the intersection marks both axes"
+        );
+    }
+}
+
+#[test]
+fn the_grid_mark_prefers_the_visible_edge_when_both_edges_align() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let screen = ScreenFrame { origin: Point::new(95.0, 200.0), right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (200.0, 250.0) };
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, screen: Some(screen), ..cx(&doc, &selection, &paint) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, 201.0, 240.0, 401.0), Point::new(150.0, 350.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 240.0 && b.x == 240.0));
+}
+
+#[test]
+fn proximity_grid_snapping_keeps_a_constant_screen_distance_as_the_view_zooms() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let normal = ToolContext { snap_to_grid: true, force_snap_to_grid: false, zoom: 1.0, ..cx(&d, &s, &p) };
+    let point = Point::new(101.5, 109.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&normal, point, &[], None), Point::new(100.0, 109.0), "only the near axis is pulled");
+    let zoomed = ToolContext { zoom: 2.0, ..normal };
+    assert_eq!(snap.hover(&zoomed, point, &[], None), point, "the same point is outside the on-screen tolerance after zooming in");
+}
+
+#[test]
+fn changing_grid_force_invalidates_a_stationary_hover() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let forced = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+    let near = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    let pointer = Point::new(108.0, 108.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&forced, pointer, &[], None), Point::new(100.0, 100.0));
+    assert!(!snap.is_current(&near, &[]), "the cached hover must be refreshed without pointer movement");
+    assert!(super::SnapSettings::of(&forced) != super::SnapSettings::of(&near));
+    assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
 }
 
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
@@ -714,6 +935,81 @@ fn pen_click_near_a_glyph_anchor_lands_on_it() {
     assert!(q.distance(anchor) > 1e-3, "{q:?} landed on the glyph anchor with Smart Guides off");
 }
 
+/// Snap to Glyph: the Parametric Shape tool's center (a drag and a double-click) and the point
+/// dragged out from it, and the Slice tool's corners, land on a glyph's anchor point as a Pen
+/// click does, with the guides shown while hovering, and not with Snap to Glyph off.
+#[test]
+fn parametric_shape_and_slice_points_land_on_a_glyph_anchor() {
+    use crate::addons::parametric_shape::ParametricShapeTool;
+    use crate::slice::SliceTool;
+    use crate::{Action, PointerEvent, PointerKind, Tool};
+    let (d, t) = glyph_doc("H", 0.0);
+    let lay = layout_text(FontDb::global(), &t);
+    let g = lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()).expect("a glyph with an outline");
+    // An anchor inside the glyph's bounds, which no glyph bounds line passes through.
+    let bb = g.outline.bounding_box();
+    let inside = |p: Point| p.x > bb.x0 + 1.0 && p.x < bb.x1 - 1.0 && p.y > bb.y0 + 1.0 && p.y < bb.y1 - 1.0;
+    let anchor = t.xf * g.outline.segments().map(|s| s.start()).find(|p| inside(*p)).expect("an anchor inside the glyph");
+    let (s, p) = (Selection::default(), paint());
+    let click = anchor + Vec2::new(1.5, -1.0);
+    let ev = |kind, q: Point| PointerEvent::new(kind, q.x, q.y);
+    let center = |v: &serde_json::Value| Point::new(v["center"][0].as_f64().unwrap(), v["center"][1].as_f64().unwrap());
+    // A press away from the type, for drags that end at the click.
+    let away = anchor + Vec2::new(-83.3, -61.7);
+    for glyphs in [true, false] {
+        let c = ToolContext { snap_to_glyph: glyphs, ..cx(&d, &s, &p) };
+        let lands = |q: Point| q.distance(anchor) < 1e-9;
+        // A Parametric Shape drawn out from the click.
+        let mut tool = ParametricShapeTool::default();
+        tool.pointer(&c, &ev(PointerKind::Down, click));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, click + Vec2::new(80.0, 60.0)));
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+        assert_eq!(lands(center(v)), glyphs, "drag, Snap to Glyph {glyphs}: {:?} vs {anchor:?}", center(v));
+        // A Parametric Shape dragged out to the click is sized and turned as one dragged out to
+        // the anchor itself.
+        let drawn_to = |q: Point| {
+            let mut tool = ParametricShapeTool::default();
+            tool.pointer(&c, &ev(PointerKind::Down, away));
+            tool.pointer(&c, &ev(PointerKind::Drag, q))
+        };
+        assert_eq!(drawn_to(click) == drawn_to(anchor), glyphs, "dragged point, Snap to Glyph {glyphs}");
+        // A click 3 px from the anchor draws nothing, though its center snaps onto the anchor.
+        let near = anchor + Vec2::new(2.5, -1.5);
+        let mut tool = ParametricShapeTool::default();
+        tool.pointer(&c, &ev(PointerKind::Down, near));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, near));
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+        assert_eq!(lands(center(v)), glyphs, "click, Snap to Glyph {glyphs}: {:?} vs {anchor:?}", center(v));
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Up, near)), vec![Action::Cancel], "click, Snap to Glyph {glyphs}");
+        // One placed with a double-click.
+        let mut tool = ParametricShapeTool::default();
+        let acts = tool.pointer(&c, &ev(PointerKind::DoubleClick, click));
+        let Some(Action::Exec(_, v)) = acts.first() else { panic!("{acts:?}") };
+        assert_eq!(lands(center(v)), glyphs, "double-click, Snap to Glyph {glyphs}: {:?} vs {anchor:?}", center(v));
+        // The pointer hovering at the click shows the guides of the anchor it would land on.
+        let mut tool = ParametricShapeTool::default();
+        tool.pointer(&c, &ev(PointerKind::Move, click));
+        assert_eq!(!tool.overlays(&c).is_empty(), glyphs, "hover, Snap to Glyph {glyphs}");
+        // A slice dragged from the click down and to the right starts at its top-left corner.
+        let mut tool = SliceTool::default();
+        tool.pointer(&c, &ev(PointerKind::Move, click));
+        assert_eq!(!tool.overlays(&c).is_empty(), glyphs, "slice hover, Snap to Glyph {glyphs}");
+        tool.pointer(&c, &ev(PointerKind::Down, click));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, click + Vec2::new(80.0, 60.0)));
+        let Some(Action::Preview(_, v)) = acts.get(1) else { panic!("{acts:?}") };
+        let corner = Point::new(v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap());
+        assert_eq!(lands(corner), glyphs, "slice, Snap to Glyph {glyphs}: {corner:?} vs {anchor:?}");
+        // One dragged from up and to the left ends at its bottom-right corner.
+        let mut tool = SliceTool::default();
+        tool.pointer(&c, &ev(PointerKind::Down, away));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, click));
+        let Some(Action::Preview(_, v)) = acts.get(1) else { panic!("{acts:?}") };
+        let f = |k: &str| v[k].as_f64().unwrap();
+        let end = Point::new(f("x") + f("width"), f("y") + f("height"));
+        assert_eq!(end.distance(anchor) < 1e-6, glyphs, "slice end, Snap to Glyph {glyphs}: {end:?} vs {anchor:?}");
+    }
+}
+
 /// Snap to Glyph: a single line of type has an x-height guide; a paragraph shows glyph bounds only.
 #[test]
 fn drawn_points_line_up_with_the_x_height_of_a_single_line() {
@@ -743,7 +1039,7 @@ fn drawn_points_line_up_with_the_x_height_of_a_single_line() {
     let mut t =
         vectorcraft_doc::TextObject::point(Point::ZERO, "HH HH", vectorcraft_doc::CharStyle { size: 60.0, rotation: 90.0, ..Default::default() });
     let frame = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 100.0, 450.0, 400.0), 0.1);
-    t.kind = vectorcraft_doc::TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&frame) };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::PathData::from_bezpath(&frame) };
     t.xf = Affine::IDENTITY;
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.justification.glyph_scaling = [100.0, 100.0, 200.0];
@@ -767,7 +1063,7 @@ fn the_x_height_guide_of_skewed_path_type_runs_through_the_glyphs_x_height() {
     path.move_to((100.0, 400.0));
     path.line_to((300.0, 54.0));
     let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "H", vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() });
-    t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     t.xf = Affine::IDENTITY;
     t.path_effect = vectorcraft_doc::PathEffect::Skew;
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -950,5 +1246,532 @@ fn a_drawn_point_lands_on_a_corner_of_a_glyphs_bounds() {
         let (q, _) =
             Targets::for_drawing(&d, &[], None, Some(GlyphSnap { anchors: false, proximity: false, ..GlyphSnap::default() })).snap_point(p, 4.0);
         assert!((q - tr).cross(dir).abs() < 1e-6, "angle {angle}: {q:?} is off the right edge");
+    }
+}
+
+/// Snap to Glyph: both ends of a gradient vector drawn on the art with the Gradient tool, a click
+/// that applies one, and its dragged start and end handles, land on a glyph's anchor point as a
+/// Pen click does, with the guides shown while hovering, and not with Snap to Glyph off. A drawn
+/// end also lands on a slanted path's segment, which no bounds line passes along, and on a
+/// construction guide through its start, and with Shift on an anchor along its 45° step. With nothing
+/// selected, hovering off the art shows no guides. A press that snaps still starts a drag only
+/// after the pointer moves 3 px from where it was pressed.
+#[test]
+fn gradient_vector_ends_land_on_a_glyph_anchor() {
+    use crate::xform::GradientTool;
+    use crate::{Action, PointerEvent, PointerKind, Tool};
+    use craft_geom::shapes;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint, Paint};
+    use vectorcraft_doc::Appearance;
+    let (mut d, t) = glyph_doc("H", 0.0);
+    let lay = layout_text(FontDb::global(), &t);
+    let g = lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()).expect("a glyph with an outline");
+    // An anchor inside the glyph's bounds, which no glyph bounds line passes through.
+    let bb = g.outline.bounding_box();
+    let inside = |p: Point| p.x > bb.x0 + 1.0 && p.x < bb.x1 - 1.0 && p.y > bb.y0 + 1.0 && p.y < bb.y1 - 1.0;
+    let anchor = t.xf * g.outline.segments().map(|s| s.start()).find(|p| inside(*p)).expect("an anchor inside the glyph");
+    let type_id = d.children(Some(d.layers[0].id)).unwrap()[0].id;
+    // A rectangle away from the type, with a gradient from (300, 100) to (400, 100).
+    let (l, rect) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), 0, Node::path(rect, shapes::rectangle(Rect::new(300.0, 50.0, 400.0, 150.0)), Appearance::default_art())).unwrap();
+    let mut gp = GradientPaint::new(Gradient::default());
+    gp.geom = Some(GradientGeom { start: Point::new(300.0, 100.0), end: Point::new(400.0, 100.0), aspect: 1.0, focal: None });
+    d.node_mut(rect).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gp)));
+    // A slanted line, its middle far from its bounds' edges.
+    let (a0, a1) = (Point::new(200.0, 420.0), Point::new(280.0, 480.0));
+    let line = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(line, shapes::line(a0, a1), Appearance::default_art())).unwrap();
+    let mut on_type = Selection::default();
+    on_type.add(type_id);
+    let mut on_rect = Selection::default();
+    on_rect.add(rect);
+    let p = paint();
+    let click = anchor + Vec2::new(1.5, -1.0);
+    let away = anchor + Vec2::new(-83.3, -61.7);
+    let ev = |kind, q: Point| PointerEvent::new(kind, q.x, q.y);
+    let preview = |acts: &[Action]| {
+        acts.iter().find_map(|a| if let Action::Preview(_, v) = a { Some(v.clone()) } else { None }).unwrap_or_else(|| panic!("{acts:?}"))
+    };
+    let at = |v: &serde_json::Value| Point::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+    for glyphs in [true, false] {
+        let c = ToolContext { snap_to_glyph: glyphs, ..cx(&d, &on_type, &p) };
+        let lands = |q: Point| q.distance(anchor) < 1e-9;
+        // The pointer hovering at the click shows the guides of the anchor a vector would start on.
+        let mut tool = GradientTool::default();
+        tool.pointer(&c, &ev(PointerKind::Move, click));
+        assert_eq!(!tool.overlays(&c).is_empty(), glyphs, "hover, Snap to Glyph {glyphs}");
+        // A vector drawn from the click starts on the anchor.
+        tool.pointer(&c, &ev(PointerKind::Down, click));
+        let v = preview(&tool.pointer(&c, &ev(PointerKind::Drag, click + Vec2::new(80.0, 60.0))));
+        assert_eq!(lands(at(&v["start"])), glyphs, "start, Snap to Glyph {glyphs}: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, click + Vec2::new(80.0, 60.0)));
+        // One drawn to beside the slanted line, a quarter of the way along (15 pt or more from its
+        // bounds' edges, centre and anchors), ends on the line.
+        let dir = (a1 - a0) / (a1 - a0).hypot();
+        let quarter = a0 + (a1 - a0) * 0.25;
+        tool.pointer(&c, &ev(PointerKind::Down, away));
+        let v = preview(&tool.pointer(&c, &ev(PointerKind::Drag, quarter + Vec2::new(-dir.y, dir.x) * 2.0)));
+        assert!((at(&v["end"]) - a0).cross(dir).abs() < 1e-6, "end on the line: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, quarter));
+        // One drawn to the click ends on it.
+        tool.pointer(&c, &ev(PointerKind::Down, away));
+        let v = preview(&tool.pointer(&c, &ev(PointerKind::Drag, click)));
+        assert_eq!(lands(at(&v["end"])), glyphs, "end, Snap to Glyph {glyphs}: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, click));
+        // A click at the click applies a gradient that starts on the anchor.
+        tool.pointer(&c, &ev(PointerKind::Down, click));
+        let acts = tool.pointer(&c, &ev(PointerKind::Up, click));
+        let v = acts.iter().find_map(|a| if let Action::Exec(_, v) = a { Some(v.clone()) } else { None }).unwrap_or_else(|| panic!("{acts:?}"));
+        assert_eq!(lands(at(&v["start"])), glyphs, "click, Snap to Glyph {glyphs}: {v}");
+        // One drawn to 2 px below the horizontal through its start, far from any target, ends on
+        // that construction guide, as a Line Segment's end does.
+        tool.pointer(&c, &ev(PointerKind::Down, away));
+        let v = preview(&tool.pointer(&c, &ev(PointerKind::Drag, away + Vec2::new(150.0, 2.0))));
+        assert!((at(&v["end"]).y - away.y).abs() < 1e-9, "end on the construction guide: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, away + Vec2::new(150.0, 2.0)));
+        // With Shift, one drawn at 45° toward the line's first anchor slides along that step onto it.
+        let shift = |kind, q: Point| PointerEvent { mods: crate::Mods { shift: true, ..Default::default() }, ..ev(kind, q) };
+        tool.pointer(&c, &shift(PointerKind::Down, a0 + Vec2::new(60.0, -60.0)));
+        let v = preview(&tool.pointer(&c, &shift(PointerKind::Drag, a0 + Vec2::new(-1.5, 0.5))));
+        assert!(at(&v["end"]).distance(a0) < 1e-9, "Shift end on the anchor: {v}");
+        tool.pointer(&c, &shift(PointerKind::Up, a0));
+        // A press 3 px from the anchor, then a move of 2 px away from it: no drag yet.
+        let near = anchor + Vec2::new(2.5, -1.5);
+        tool.pointer(&c, &ev(PointerKind::Down, near));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, near + Vec2::new(1.5, -1.0)));
+        assert!(acts.is_empty(), "drag start, Snap to Glyph {glyphs}: {acts:?}");
+        tool.pointer(&c, &ev(PointerKind::Up, near + Vec2::new(1.5, -1.0)));
+        // The end handle of the rectangle's gradient Alt-dragged to the click lands on the anchor.
+        let c = ToolContext { snap_to_glyph: glyphs, ..cx(&d, &on_rect, &p) };
+        let mut tool = GradientTool::default();
+        // Hovering over the handle (on the rectangle's edge) shows no guides.
+        tool.pointer(&c, &ev(PointerKind::Move, Point::new(400.0, 100.0)));
+        assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })), "hover over the handle");
+        let alt = |kind, q: Point| PointerEvent { mods: crate::Mods { alt: true, ..Default::default() }, ..ev(kind, q) };
+        tool.pointer(&c, &alt(PointerKind::Down, Point::new(400.0, 100.0)));
+        let v = preview(&tool.pointer(&c, &alt(PointerKind::Drag, click)));
+        assert_eq!(lands(at(&v["end"])), glyphs, "end handle, Snap to Glyph {glyphs}: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, click));
+        // The start handle dragged to the click lands on the anchor.
+        tool.pointer(&c, &ev(PointerKind::Down, Point::new(300.0, 100.0)));
+        let v = preview(&tool.pointer(&c, &ev(PointerKind::Drag, click)));
+        assert_eq!(lands(at(&v["start"])), glyphs, "start handle, Snap to Glyph {glyphs}: {v}");
+        tool.pointer(&c, &ev(PointerKind::Up, click));
+        // With nothing selected, hovering beside the rectangle (off the art and its 1 pt stroke,
+        // where a press draws nothing, but within the snapping tolerance of its edge) shows no
+        // guides.
+        let none = Selection::default();
+        let c = ToolContext { snap_to_glyph: glyphs, ..cx(&d, &none, &p) };
+        let mut tool = GradientTool::default();
+        tool.pointer(&c, &ev(PointerKind::Move, Point::new(296.2, 75.0)));
+        assert!(tool.overlays(&c).is_empty(), "hover off the art: {:?}", tool.overlays(&c));
+    }
+}
+
+/// With Smart Guides off, View → Snap to Point still pulls a drawn point onto an anchor, but
+/// draws no Smart Guides: no "anchor" label, no lines.
+#[test]
+fn snap_to_point_without_smart_guides_shows_no_guides() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    // Within Snap to Point's 2 px of the anchor at (200, 200).
+    let at = Point::new(201.0, 199.0);
+    let off = ToolContext { smart_guides: false, snap_to_point: true, ..cx(&d, &s, &p) };
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&off, at, &[], None), Point::new(200.0, 200.0));
+    assert!(snap.guides().is_empty(), "{:?}", snap.guides());
+    assert_eq!(snap.press(&off, at, &[], None), Point::new(200.0, 200.0));
+    assert!(snap.guides().is_empty(), "{:?}", snap.guides());
+    // A dragged selection's grabbed point too.
+    let (q, ov) = Targets::snap_to_point(&off, &[]).unwrap().snap_point(at, 4.0);
+    assert_eq!((q, ov.len()), (Point::new(200.0, 200.0), 0), "{ov:?}");
+    // Smart Guides on: the same point says "anchor".
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&cx(&d, &s, &p), at, &[], None), Point::new(200.0, 200.0));
+    assert_eq!(labels(snap.guides()), ["anchor"]);
+}
+
+#[test]
+fn proportional_side_resize_marks_its_aligned_endpoints() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (handle, width, height) in [
+        (Handle::Left, 100.0, 100.0),
+        (Handle::Right, 100.0, 100.0),
+        (Handle::Top, 100.0, 100.0),
+        (Handle::Bottom, 100.0, 100.0),
+        (Handle::Left, 100.0, 80.0),
+    ] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let origin = handle.opposite().pos(bounds.rect);
+        let drag = origin + (handle.pos(bounds.rect) - origin) * 0.79;
+        let requested = crate::bbox::scale_for_drag(bounds.rect, handle, drag, true, false);
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, handle, requested, true, false);
+        assert!((scale.as_coeffs()[0] - 0.8).abs() < 1e-8, "{handle:?}, {bounds:?}: {scale:?}");
+        assert_eq!(marks.len(), if height == 100.0 { 2 } else { 1 }, "{handle:?}: {marks:?}");
+    }
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 100.0, 100.0), angle: 0.0 };
+    let requested = crate::bbox::scale_for_drag(bounds.rect, Handle::Left, Point::new(25.0, 50.0), true, false);
+    let (_, marks) = PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Left, requested, true, false);
+    assert!(marks.is_empty(), "outside proximity tolerance: {marks:?}");
+}
+
+#[test]
+fn proportional_resize_marks_an_intersection_even_when_the_scale_returns_to_one() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (width, height, expected) in [(200.0, 200.0, 2), (200.0, 191.0, 1), (200.0, 0.0, 1), (0.0, 200.0, 1)] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(0.98), true, false);
+        assert!((scale.as_coeffs()[0] - 1.0).abs() < 1e-8);
+        assert_eq!(marks.len(), expected, "{bounds:?}: {marks:?}");
+    }
+}
+
+fn angle_guide_path(doc: &mut Document, path: &BezPath, guide: bool) -> NodeId {
+    let id = doc.alloc_id();
+    let mut node = Node::path(id, craft_geom::PathData::from_bezpath(path), vectorcraft_doc::Appearance::default_art());
+    if let NodeKind::Path { guide: flag, .. } = &mut node.kind {
+        *flag = guide;
+    }
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    id
+}
+
+#[test]
+fn angle_guides_include_the_stationary_original_only_while_copying() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((200.0, 200.0));
+    path.line_to((280.0, 280.0));
+    path.line_to((360.0, 200.0));
+    let id = angle_guide_path(&mut doc, &path, false);
+    let mut selection = Selection::default();
+    selection.objects.push(id);
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut edges = RotationEdges::begin(&context).unwrap();
+    let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_2, Point::new(280.0, 240.0));
+    assert!(edges.overlays(&context, turn, false).is_none());
+    assert!(edges.overlays(&context, turn, true).is_some());
+    assert!(edges.overlays(&context, turn, false).is_none(), "releasing Alt excludes the original again");
+    let disabled = ToolContext { alignment_guides: false, ..context };
+    assert!(edges.overlays(&disabled, turn, true).is_none());
+    assert!(RotationEdges::begin(&disabled).is_none());
+}
+
+#[test]
+fn rotation_angle_guides_match_edges_revealed_by_zooming_out() {
+    let (mut doc, _) = doc_with_rect();
+    let mut moving = BezPath::new();
+    moving.move_to((100.0, 100.0));
+    moving.line_to((180.0, 140.0));
+    let fixed_a = Point::new(650.0, 180.0);
+    let fixed_b = Point::new(750.0, 230.0);
+    let mut fixed = BezPath::new();
+    fixed.move_to(fixed_a);
+    fixed.line_to(fixed_b);
+    let moving_id = angle_guide_path(&mut doc, &moving, false);
+    angle_guide_path(&mut doc, &fixed, false);
+    let mut outside = BezPath::new();
+    outside.move_to((2000.0, 2000.0));
+    for index in 1..=targets::BUDGET {
+        outside.line_to((2000.0 + index as f64, 2000.0 + (index % 2) as f64));
+    }
+    let layer = doc.layers[0].id;
+    let top = doc.layers[0].children().unwrap().len();
+    let outside_id = doc.alloc_id();
+    let outside = Node::path(outside_id, craft_geom::PathData::from_bezpath(&outside), vectorcraft_doc::Appearance::default_art());
+    doc.insert(Some(layer), top, outside).unwrap();
+    let mut selection = Selection::default();
+    selection.objects.push(moving_id);
+    let paint = paint();
+    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) };
+    let start = ToolContext { screen: Some(screen), ..cx(&doc, &selection, &paint) };
+    let mut edges = RotationEdges::begin(&start).unwrap();
+    assert!(edges.overlays(&start, Affine::IDENTITY, false).is_none());
+    let zoomed = ScreenFrame { right: screen.right * 2.0, down: screen.down * 2.0, ..screen };
+    let mut shown = doc.clone();
+    angle_guide_path(&mut shown, &moving, false);
+    let end = ToolContext { doc: &shown, interaction_doc: Some(&doc), screen: Some(zoomed), zoom: start.zoom / 2.0, ..start };
+    let lines = edges.overlays(&end, Affine::IDENTITY, false).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == fixed_a && b == fixed_b));
+}
+
+#[test]
+fn angle_guides_find_straight_segments_after_curves() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((200.0, 200.0));
+    for i in 0..64 {
+        let x = 200.0 + i as f64;
+        path.curve_to((x, 190.0), (x, 210.0), (x + 1.0, 200.0));
+    }
+    let id = angle_guide_path(&mut doc, &path, false);
+    let mut selection = Selection::default();
+    selection.objects.push(id);
+    let paint = paint();
+    assert!(RotationEdges::begin(&cx(&doc, &selection, &paint)).is_none(), "curves alone have no straight edges");
+    path.line_to((344.0, 240.0));
+    let node = doc.node_mut(id).unwrap();
+    if let NodeKind::Path { path: data, .. } = &mut node.kind {
+        *data = craft_geom::PathData::from_bezpath(&path);
+    }
+    let context = cx(&doc, &selection, &paint);
+    let mut edges = RotationEdges::begin(&context).unwrap();
+    assert!(edges.overlays(&context, Affine::IDENTITY, true).is_some());
+    assert!(edges.overlays(&context, Affine::IDENTITY, false).is_none());
+}
+
+#[test]
+fn angle_guides_hide_guide_paths_without_hiding_artwork() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((100.0, 100.0));
+    path.line_to((180.0, 140.0));
+    angle_guide_path(&mut doc, &path, true);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
+    let (a, b) = (Point::new(200.0, 200.0), Point::new(280.0, 240.0));
+    assert!(targets.parallel_edge(&context, a, b).is_some());
+    let locked = ToolContext { guides: false, ..context };
+    assert!(targets.parallel_edge(&locked, a, b).is_some(), "visible locked guides still match");
+    let hidden = ToolContext { guides: false, guides_visible: false, ..context };
+    assert!(targets.parallel_edge(&hidden, a, b).is_none(), "a cached visible guide must disappear when hidden");
+    assert!(targets.parallel_edge(&context, a, b).is_some());
+    angle_guide_path(&mut doc, &path, false);
+    let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
+    for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
+        assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
+    }
+}
+
+#[test]
+fn angle_guides_choose_visible_edges_and_keep_crossing_edges() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((-20.0, 200.0));
+    path.line_to((-10.0, 205.0));
+    path.line_to((100.0, 100.0));
+    path.line_to((200.0, 150.0));
+    angle_guide_path(&mut doc, &path, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = ToolContext {
+        screen: Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) }),
+        ..cx(&doc, &selection, &paint)
+    };
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(10.0, 210.0), Point::new(30.0, 220.0)).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(100.0, 100.0) && b == Point::new(200.0, 150.0)));
+    let rect = Rect::new(0.0, 0.0, 500.0, 500.0);
+    assert!(targets::line_visible(Line::new((-10.0, 100.0), (510.0, 360.0)), rect));
+    assert!(targets::line_visible(Line::new((0.0, -10.0), (0.0, 510.0)), rect));
+    assert!(!targets::line_visible(Line::new((-100.0, 90.0), (90.0, -100.0)), rect), "overlapping bounds need not mean an intersecting edge");
+    assert!(!targets::line_visible(Line::new((-10.0, 100.0), (-10.0, 200.0)), rect));
+    let moved_view = ToolContext { screen: context.screen.map(|screen| ScreenFrame { origin: Point::new(600.0, 600.0), ..screen }), ..context };
+    assert!(targets.parallel_edge(&moved_view, Point::new(10.0, 210.0), Point::new(30.0, 220.0)).is_none());
+    let screen = context.screen;
+    let mut crossing = BezPath::new();
+    crossing.move_to((-10.0, 95.0));
+    crossing.line_to((510.0, 355.0));
+    angle_guide_path(&mut doc, &crossing, false);
+    let context = ToolContext { screen, ..cx(&doc, &selection, &paint) };
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(230.0, 215.0), Point::new(270.0, 235.0)).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(-10.0, 95.0) && b == Point::new(510.0, 355.0)));
+}
+
+#[test]
+fn angle_guides_clip_hidden_and_crossing_edges_to_ancestor_masks() {
+    let (mut doc, _) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let mut visible = BezPath::new();
+    visible.move_to((100.0, 300.0));
+    visible.line_to((180.0, 340.0));
+    let visible_id = angle_guide_path(&mut doc, &visible, false);
+    let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+    let mask_id = mask.id;
+    let mut path = BezPath::new();
+    path.move_to((300.0, 300.0));
+    path.line_to((380.0, 340.0));
+    let child_id = doc.alloc_id();
+    let child = Node::path(child_id, craft_geom::PathData::from_bezpath(&path), Default::default());
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(child)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    doc.insert(Some(layer), 0, group).unwrap();
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(320.0, 280.0), Point::new(360.0, 300.0));
+    let context = cx(&doc, &selection, &paint);
+    for targets in [Targets::for_angle_guides(&context, &[]), Targets::for_drawing(&doc, &[], None, None)] {
+        let (_, lines) = targets.parallel_edge(&context, a, b).unwrap();
+        assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(100.0, 300.0) && b == Point::new(180.0, 340.0)), "{lines:?}");
+    }
+    let mut crossing = BezPath::new();
+    crossing.move_to((50.0, 100.0));
+    crossing.line_to((250.0, 200.0));
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(child_id).unwrap().kind {
+        *path = craft_geom::PathData::from_bezpath(&crossing);
+    }
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(140.0, 140.0), Point::new(160.0, 150.0)).unwrap();
+    assert!(
+        matches!(lines[1], Overlay::Line { a, b, .. } if a.distance(Point::new(100.0, 125.0)) < 1e-6 && b.distance(Point::new(200.0, 175.0)) < 1e-6),
+        "{lines:?}"
+    );
+    assert!(targets.parallel_edge(&context, a, a).is_none(), "a zero-length tested edge has no angle");
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(mask_id).unwrap().kind {
+        *path = Default::default();
+    }
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_angle_guides(&context, &[visible_id]);
+    assert!(targets.parallel_edge(&context, a, b).is_none(), "an empty mask hides every child edge");
+}
+
+fn effect_mask_angle_fixture() -> Document {
+    let (mut doc, _, art) = doc_with_moved_clip_region();
+    let mut edge = BezPath::new();
+    edge.move_to((350.0, 425.0));
+    edge.line_to((650.0, 475.0));
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(art).unwrap().kind {
+        *path = craft_geom::PathData::from_bezpath(&edge);
+    }
+    doc
+}
+
+fn assert_effect_mask_angle(lines: [Overlay; 2], outline: bool) {
+    let (left, right) = if outline { (400.0, 500.0) } else { (500.0, 600.0) };
+    assert!(
+        matches!(lines[1], Overlay::Line { a, b, .. }
+        if (a.x - left).abs() < 1e-6 && (b.x - right).abs() < 1e-6),
+        "outline={outline}: {lines:?}"
+    );
+}
+
+#[test]
+fn angle_guides_effect_masks_follow_outline_mode() {
+    let doc = effect_mask_angle_fixture();
+    let selection = Selection::default();
+    let paint = paint();
+    for outline in [false, true] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        let (_, lines) =
+            Targets::for_angle_guides(&context, &[]).parallel_edge(&context, Point::new(420.0, 300.0), Point::new(480.0, 310.0)).unwrap();
+        assert_effect_mask_angle(lines, outline);
+    }
+}
+
+#[test]
+fn drawing_angle_guides_refresh_effect_masks_when_outline_changes() {
+    let doc = effect_mask_angle_fixture();
+    let selection = Selection::default();
+    let paint = paint();
+    let mut snap = DrawSnap::default();
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    for outline in [false, true, false] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        assert!(!snap.is_current(&context, &[]), "a mode change invalidates cached drawing targets");
+        snap.hover(&context, a, &[], None);
+        assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), outline);
+    }
+}
+
+#[test]
+fn angle_guides_refresh_effect_masks_when_stroke_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (mut doc, a, b) = doc_with_stroke_lobe_clip();
+    let offset = Vec2::new(-100.0, 0.0);
+    let mut path = BezPath::new();
+    path.move_to(a + offset);
+    path.line_to(b + offset);
+    let id = angle_guide_path(&mut doc, &path, false);
+    let selection = Selection { objects: vec![id], ..Default::default() };
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut snap = DrawSnap::default();
+    let mut rotation = RotationEdges::begin(&cx).unwrap();
+    with_trim_inner_lobes(false, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_some());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_some());
+    });
+    with_trim_inner_lobes(true, || {
+        snap.hover(&cx, a, &[id], None);
+        assert!(snap.parallel_edge(&cx, a, b).is_none());
+        assert!(rotation.overlays(&cx, Affine::IDENTITY, false).is_none());
+    });
+}
+
+#[test]
+fn angle_guides_effect_masks_follow_isolation_scope() {
+    let mut doc = effect_mask_angle_fixture();
+    let layer = doc.layers[0].id;
+    if let NodeKind::Layer { preview, .. } = &mut doc.node_mut(layer).unwrap().kind {
+        *preview = false;
+    }
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    let group = doc.layers[0].children().unwrap().iter().find(|n| n.clips()).unwrap().id;
+    for isolation in [None, Some(group), Some(layer)] {
+        for outline in [false, true] {
+            let context = ToolContext { isolation, outline, ..cx(&doc, &selection, &paint) };
+            let (_, lines) = Targets::for_angle_guides(&context, &[]).parallel_edge(&context, a, b).unwrap();
+            assert_effect_mask_angle(lines, outline || isolation.is_none());
+        }
+    }
+}
+
+#[test]
+fn path_snapping_keeps_segments_without_collecting_angle_guides() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((300.0, 300.0));
+    path.line_to((500.0, 400.0));
+    angle_guide_path(&mut doc, &path, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let moved = Targets::for_move_by_anchor(&context, &[]);
+    let dragged = Targets::for_anchor_drag(&doc, &selection);
+    for targets in [moved, dragged] {
+        assert!(targets.angle_segments.is_empty());
+        let (snapped, _) = targets.snap_onto_path(Point::new(400.0, 351.0), 4.0, None).unwrap();
+        assert!(snapped.distance(Point::new(400.4, 350.2)) < 1e-6, "{snapped:?}");
+    }
+}
+
+#[test]
+fn drawing_angle_guides_refresh_effect_masks_when_isolation_changes() {
+    let mut doc = effect_mask_angle_fixture();
+    let layer = doc.layers[0].id;
+    if let NodeKind::Layer { preview, .. } = &mut doc.node_mut(layer).unwrap().kind {
+        *preview = false;
+    }
+    let selection = Selection::default();
+    let paint = paint();
+    let mut snap = DrawSnap::default();
+    let mut settings = None;
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    for isolation in [None, Some(layer), None] {
+        let context = ToolContext { isolation, ..cx(&doc, &selection, &paint) };
+        let current = super::SnapSettings::of(&context);
+        assert!(settings.as_ref().is_none_or(|previous| *previous != current), "isolation changes invalidate cached hover settings");
+        settings = Some(current);
+        assert!(!snap.is_current(&context, &[]), "isolation changes invalidate cached drawing targets");
+        snap.hover(&context, a, &[], None);
+        assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), isolation.is_none());
     }
 }

@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use super::build::Frame;
-use super::slots::OUTLINE_REACH;
+use super::slots::{OUTLINE_REACH, drawn_box};
 use super::{Arc, Document, Node, NodeKind, Rect};
 
 /// `doc` with its layers that don't print hidden, when it has any.
@@ -570,6 +572,34 @@ impl PageView {
             }
         }
     }
+
+    /// Which pixels of each of the pages `on` `art` inks (draws over with an alpha above 8 of 255),
+    /// drawn as the layers are drawn on them, row by row.
+    pub(super) fn inked(&mut self, art: &Document, on: &[usize]) -> Vec<(usize, Vec<bool>)> {
+        self.draw(art, on)
+            .into_iter()
+            .map(|(i, drawn)| (i, drawn.pixels.as_chunks::<4>().0.iter().map(|p| u32::from(p[3]) > WHITE).collect()))
+            .collect()
+    }
+
+    /// Of the pixels of page `i` that `marks` marks (row by row), how many `b` draws differently from
+    /// the page, as [`compared`] counts them: those that differ (with `reflow`, those away from type),
+    /// and those that differ with all their neighbors, away from type. `None` when `marks` isn't the
+    /// page's size.
+    pub(super) fn differing_in(&mut self, b: &Document, i: usize, marks: &[bool], reflow: bool) -> Option<(usize, usize)> {
+        self.layered(b, &[i]);
+        let printed = as_printed(b);
+        let b = printed.as_ref().unwrap_or(b);
+        let page = self.pages.get(i)?;
+        let layered = self.drawn.last()?.pages.get(i)?.as_ref()?;
+        let (differs, typed, solid) = differing_pixels(&page.drawn, &layered.pixels, &page.counted_type(b, page.region, reflow), &page.skipped())?;
+        if marks.len() != differs.len() {
+            return None;
+        }
+        let any = marks.iter().zip(&differs).zip(&typed).filter(|((m, d), t)| **m && **d && !(reflow && **t)).count();
+        let solid = marks.iter().zip(&solid).filter(|(m, s)| **m && **s).count();
+        Some((any, solid))
+    }
 }
 
 /// The `w` × `h` pixels of `from` from pixel (`x`, `y`): `None` unless they lie in it, from a pixel.
@@ -671,6 +701,46 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
     compared(&x, &y, &areas, &[])
 }
 
+/// The raster of one visible page, reused while weighing its candidate artboards.
+pub(super) struct PageComparison<'a> {
+    page: vectorcraft_render::Rendered,
+    layers: Cow<'a, Document>,
+    scale: f64,
+    samples: u32,
+}
+
+impl<'a> PageComparison<'a> {
+    pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
+        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), Cow::Owned);
+        let scale = compare_scale(page);
+        let samples = comparison_samples(visible);
+        #[cfg(test)]
+        REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
+        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
+        Self { page: rendered, layers, scale, samples }
+    }
+
+    /// The share of differing pixels. Choosing an artboard uses the total alone.
+    pub(super) fn difference(&self, board: Rect) -> f64 {
+        // The two documents' images can share their keys and have different pixels.
+        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
+        let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
+        let area = self.page.width as usize * self.page.height as usize;
+        let different = pixels.take(area).filter(|(a, b)| differ(a, b)).count();
+        different as f64 / area as f64
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_PAGE_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_reference_page_draws() -> usize {
+    REFERENCE_PAGE_DRAWS.with(|draws| draws.replace(0))
+}
+
 /// How two drawings of the same size differ, each drawn on nothing and seen on white, away from
 /// the type in `areas` (pixels), pixels in `skip` counting as alike. Pixels are compared by lightness, and by whether they are inked
 /// at all ([`differ`]): the page of an RGB document is written in the colours' CMYK equivalents,
@@ -682,19 +752,34 @@ pub(super) fn compared(x: &vectorcraft_render::Rendered, y: &vectorcraft_render:
 /// [`compared`], and which of the pixels (row by row) are counted in its `solid` share: none when
 /// the drawings can't be compared.
 fn compared_with_solid(x: &vectorcraft_render::Rendered, y: &vectorcraft_render::Rendered, areas: &[Rect], skip: &[Rect]) -> (Difference, Vec<bool>) {
-    if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
+    let Some((differs, typed, solid)) = differing_pixels(x, y, areas, skip) else {
         return (Difference { any: 1.0, art: 1.0, solid: 1.0, typed: 0.0 }, vec![]);
-    }
+    };
+    let area = (f64::from(x.width) * f64::from(x.height)).max(1.0);
+    let any = differs.iter().filter(|d| **d).count() as f64 / area;
+    let art = differs.iter().zip(&typed).filter(|(d, t)| **d && !**t).count() as f64 / area;
+    let shares = Difference { any, art, solid: solid.iter().filter(|s| **s).count() as f64 / area, typed: any - art };
+    (shares, solid)
+}
+
+/// Which pixels (row by row) of two drawings of the same size differ ([`differ`], those in `skip`
+/// counting as alike), which of those lie in the type's `areas`, and which differ with all their
+/// neighbors away from type: [`compared`]'s pixels. `None` when the drawings can't be compared.
+fn differing_pixels(
+    x: &vectorcraft_render::Rendered,
+    y: &vectorcraft_render::Rendered,
+    areas: &[Rect],
+    skip: &[Rect],
+) -> Option<(Vec<bool>, Vec<bool>, Vec<bool>)> {
+    let pixels = comparable_pixels(x, y)?;
     let (w, h) = (x.width as usize, x.height as usize);
     // Pixels in `skip` count as alike.
     let skipped = in_areas(skip, w, h);
-    let differs: Vec<bool> =
-        x.pixels.as_chunks::<4>().0.iter().zip(y.pixels.as_chunks::<4>().0).zip(&skipped).map(|((p, q), s)| !*s && differ(p, q)).collect();
+    let differs: Vec<bool> = pixels.zip(&skipped).map(|((p, q), s)| !*s && differ(p, q)).collect();
     if !differs.contains(&true) {
-        return (Difference { any: 0.0, art: 0.0, solid: 0.0, typed: 0.0 }, vec![false; w * h]);
+        return Some((differs, vec![false; w * h], vec![false; w * h]));
     }
-    let typed = in_areas(areas, w, h);
-    let art = differs.iter().zip(&typed).filter(|(d, t)| **d && !**t).count();
+    let typed: Vec<bool> = in_areas(areas, w, h).into_iter().zip(&differs).map(|(t, d)| t && *d).collect();
     // Which pixels differ with their left and right neighbors.
     let mut across = vec![false; w * h];
     for (k, a) in across.iter_mut().enumerate() {
@@ -706,20 +791,29 @@ fn compared_with_solid(x: &vectorcraft_render::Rendered, y: &vectorcraft_render:
     for (k, s) in solid.iter_mut().enumerate().skip(w).take(w * h.saturating_sub(2)) {
         *s = !typed.get(k).copied().unwrap_or(true) && [k - w, k, k + w].iter().all(|n| across.get(*n).copied().unwrap_or(false));
     }
-    let area = (w as f64 * h as f64).max(1.0);
-    let any = differs.iter().filter(|d| **d).count() as f64 / area;
-    let art = art as f64 / area;
-    let shares = Difference { any, art, solid: solid.iter().filter(|s| **s).count() as f64 / area, typed: any - art };
-    (shares, solid)
+    Some((differs, typed, solid))
+}
+
+/// Corresponding pixels of two nonempty drawings of the same dimensions.
+fn comparable_pixels<'a>(
+    x: &'a vectorcraft_render::Rendered,
+    y: &'a vectorcraft_render::Rendered,
+) -> Option<impl Iterator<Item = (&'a [u8; 4], &'a [u8; 4])>> {
+    if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
+        return None;
+    }
+    Some(x.pixels.as_chunks::<4>().0.iter().zip(y.pixels.as_chunks::<4>().0))
 }
 
 /// Where the type that shows in `nodes` is, in pixels of `region` drawn at `scale` (with a margin
-/// for the strokes round it). The type in a live envelope isn't: the envelope draws it bent, away
-/// from its text object's box, and is weighed as the art it draws, as its drawn art would be.
+/// for the strokes round it): where it draws ([`drawn_box`]), so that type made from the text
+/// document that differs from the page's counts as type whatever its alignment. The type in a
+/// live envelope isn't: the envelope draws it bent, away from its text object's box, and is
+/// weighed as the art it draws, as its drawn art would be.
 fn type_areas(nodes: &[Arc<Node>], region: Rect, scale: f64, out: &mut Vec<Rect>) {
     for n in nodes.iter().filter(|n| n.visible) {
         if let NodeKind::Text(_) = n.kind
-            && let Some(b) = n.visual_bounds()
+            && let Some(b) = drawn_box(n)
         {
             let px =
                 |r: Rect| Rect::new((r.x0 - region.x0) * scale, (r.y0 - region.y0) * scale, (r.x1 - region.x0) * scale, (r.y1 - region.y0) * scale);
@@ -738,7 +832,7 @@ fn all_type_areas(nodes: &[Arc<Node>], region: Rect, scale: f64, out: &mut Vec<R
     for n in nodes {
         let placed = matches!(&n.kind, NodeKind::Image(im) if im.link.is_some());
         if (placed || matches!(n.kind, NodeKind::Text(_)))
-            && let Some(b) = n.visual_bounds()
+            && let Some(b) = drawn_box(n)
         {
             let b = b.inflate(OUTLINE_REACH, OUTLINE_REACH);
             out.push(Rect::new((b.x0 - region.x0) * scale, (b.y0 - region.y0) * scale, (b.x1 - region.x0) * scale, (b.y1 - region.y0) * scale));
@@ -879,7 +973,7 @@ const NOTABLE_DIFFERENCE: f64 = 0.002;
 pub(in crate::import) const MAX_SOLID_DIFFERENCE: f64 = 0.001;
 
 /// How far (points) the art the layers print may reach past a page that holds it all.
-const PAST_THE_PAGE: f64 = 1.0;
+pub(super) const PAST_THE_PAGE: f64 = 1.0;
 
 /// Do the layers' art and the page's own look alike (where the page holds all the art that prints,
 /// also round it), on every page the frame has ([`Frame::more`])? An error says they don't; `Ok` has
@@ -982,7 +1076,7 @@ mod tests {
             items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
             ..Default::default()
         };
-        let node = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(rect), appearance);
+        let node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(rect), appearance);
         let id = node.id;
         doc.insert(Some(layer), 0, node).unwrap();
         id

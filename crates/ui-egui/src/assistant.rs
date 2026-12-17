@@ -8,10 +8,37 @@ mod host;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{AssistantControl, AssistantHostFactory};
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use host::{Binding, next_request, withdraw_stale_input};
+#[cfg(not(target_arch = "wasm32"))]
 mod remote;
+
+/// Why the app stays open while the assistant has work that closing would lose.
+pub(crate) const BUSY: &str = "Finish or save the assistant's draft and stop active work before quitting.";
+
+/// The web build has no assistant, so nothing binds a request.
+#[cfg(target_arch = "wasm32")]
+pub(crate) enum Binding {}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn next_request(_: &mut VectorcraftApp) -> Option<(craft::automation::ControlRequest, Option<Binding>)> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn keep_channel(_: &mut VectorcraftApp) {}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn withdraw_stale_input(_: &mut VectorcraftApp, _: &craft::ui::runtime::windows::WindowHost) {}
 
 #[derive(Default)]
 pub(crate) struct Assistant {
+    /// Requests of the running turn, for the app's control loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    queue: std::collections::VecDeque<(craft::automation::ControlRequest, Binding)>,
+    /// What binds the request the control loop holds back, when it is the assistant's.
+    pub deferred: Option<Binding>,
+    /// What binds the assistant's injected input until a pass has taken all of it.
+    pub input: Option<Binding>,
     pub open: bool,
     pub window: Option<Option<(u64, u32)>>,
     pub epoch: u64,
@@ -47,6 +74,20 @@ impl VectorcraftApp {
         self.assistant.enabled = true;
         self.assistant.remote.enabled = true;
         self.assistant.widget.available = true;
+        self.leave_updates_to_the_launcher();
+        keep_channel(self);
+    }
+}
+
+/// Gives the window a control channel when it has none: the control loop answers the assistant's requests too. Without
+/// a control server (agents off, or turned off while the app runs) nothing else sends on it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keep_channel(app: &mut VectorcraftApp) {
+    if app.channel.is_none() && app.assistant.remote.enabled {
+        app.channel = Some(craft::automation::ControlChannel::new(std::sync::mpsc::channel().1));
+        // The request held back, if any, went with the old channel.
+        app.assistant.deferred = None;
+        app.assistant.input = None;
     }
 }
 

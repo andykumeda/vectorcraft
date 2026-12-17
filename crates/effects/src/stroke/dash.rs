@@ -45,6 +45,12 @@ pub struct Dashed {
     pub dots: Vec<Dot>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Dash constructions on this thread.
+    pub(super) static DASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
 /// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
 /// (then the line is drawn solid too).
@@ -73,6 +79,8 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if !period.is_finite() {
         return None;
     }
+    #[cfg(test)]
+    DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let plans: Vec<Plan> = subpaths(bp)
         .into_iter()
         .map(|(r, closed)| {
@@ -134,6 +142,10 @@ impl Plan {
 
     fn fitted(mut segs: Vec<PathSeg>, mut lens: Vec<f64>, closed: bool, period: f64) -> Self {
         let n = segs.len();
+        // A subpath with no segments (a lone moveto) has no runs to fit.
+        if n == 0 {
+            return Self::exact(segs, lens, closed, period);
+        }
         // Corners: where segments with length meet at a kink (zero-length ones have no direction).
         let live: Vec<usize> = (0..n).filter(|&i| lens[i] > EPS).collect();
         let mut corners: Vec<usize> = live.windows(2).filter(|w| kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();

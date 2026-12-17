@@ -400,6 +400,241 @@ fn stroke_set_refuses_an_unknown_key() {
     }
 }
 
+/// `object.setLiveShape` names every key it reads, and each of its `items` takes `id` and
+/// `corners` alone: another key, at the top level, in an item or in a batch step, is refused
+/// instead of being ignored.
+#[test]
+fn set_live_shape_refuses_an_unknown_key() {
+    const ID: &str = "object.setLiveShape";
+    assert!(!UNCHECKED.contains(&ID));
+    let e = refusal(ID, json!({"id": 3, "path": [[0, 0], [1, 1]], "radius": 5}));
+    assert!(e.starts_with("unknown parameter `path`; the command takes: ") && e.contains("relativeRadii"), "{e}");
+    let e = refusal(ID, json!({"radiuss": 5}));
+    assert_eq!(e, "unknown parameter `radiuss`; did you mean `radius`?");
+    let e = refusal(ID, json!({"items": [{"id": 3, "corners": [0]}, {"id": 4, "corner": [0]}], "radius": 5}));
+    assert_eq!(e, "unknown parameter `items[1].corner`; did you mean `items[1].corners`?");
+    let e = refusal(ID, json!({"items": [{"id": 3, "radius": 5}]}));
+    assert_eq!(e, "unknown parameter `items[0].radius`; the command takes: items[0].id, items[0].corners");
+    let step = |params| json!({"commands": [{"command": "select.all", "params": {}}, {"command": ID, "params": params}]});
+    for (bad, key) in [(json!({"path": "x"}), "path"), (json!({"items": [{"id": 3, "kind": "chamfer"}]}), "items[0].kind")] {
+        match check_params("command.batch", &step(bad.clone())) {
+            Err(EngineError::BadParams { cmd, msg }) => {
+                assert!(cmd == ID && msg.starts_with(&format!("unknown parameter `{key}`")), "{bad}: {cmd} {msg}")
+            }
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    for ok in [
+        json!({"items": [{"id": 3, "corners": [0, 2]}, {"id": 4}], "radius": 5}),
+        json!({"corners": [0], "kind": "chamfer", "radius": 2, "relativeRadii": false}),
+        json!({"id": 3, "radius": 5}),
+        json!({"ids": [3], "sides": 6, "polygonAngle": 15, "polygonRadius": 20, "sideLength": null, "makeSidesEqual": true}),
+        json!({"pieStart": 30, "pieEnd": 90, "invertPie": true}),
+        json!({"pieEnd": 90, "constrainPie": true}),
+        json!({"ids": [3], "lineLength": 72, "lineAngle": 90}),
+        json!({"items": null}),
+    ] {
+        assert!(check_params(ID, &ok).is_ok(), "{ok}");
+        assert!(check_params("command.batch", &step(ok.clone())).is_ok(), "{ok}");
+    }
+}
+
+/// An object id given as something other than a whole number (`"5"`, `-1`) is refused as such,
+/// naming its key, not as a missing id; an id left out is still a missing one.
+#[test]
+fn a_malformed_object_id_is_not_reported_as_missing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = undo(&s);
+    let points = json!([[0, 0], [10, 10], [20, 0]]);
+    for bad in [json!("5"), json!(-1)] {
+        let id = || json!({ "id": bad });
+        let with = |extra: serde_json::Value| {
+            let mut p = id();
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        for (cmd, p, key) in [
+            ("stroke.widthPoint.set", id(), "id"),
+            ("stroke.widthPoint.copy", id(), "id"),
+            ("stroke.widthPoint.remove", id(), "id"),
+            ("path.curvatureEdit", id(), "id"),
+            ("path.removeAnchor", id(), "id"),
+            ("path.convertAnchor", id(), "id"),
+            ("path.reshapeSegment", id(), "id"),
+            ("path.split", id(), "id"),
+            ("path.appendAnchor", id(), "id"),
+            ("path.close", id(), "id"),
+            ("path.setHandle", id(), "id"),
+            ("path.moveAnchor", id(), "id"),
+            ("path.setAnchors", id(), "id"),
+            ("path.reshape", id(), "id"),
+            ("path.insertAnchor", id(), "id"),
+            ("path.freehand", json!({"points": points, "extend": {"id": bad}}), "id"),
+            ("path.freehand", json!({"points": points, "redraw": {"id": bad}}), "id"),
+            ("document.node", id(), "id"),
+            ("layer.target", id(), "id"),
+            ("layer.setCurrent", id(), "id"),
+            ("layer.selectAll", id(), "id"),
+            ("layer.move", with(json!({"target": 1})), "id"),
+            ("layer.move", json!({"ids": [1], "target": bad}), "target"),
+            ("node.move", id(), "id"),
+            ("node.move", json!({"id": 1, "parent": bad}), "parent"),
+            ("text.reshapeArea", with(json!({"anchors": []})), "id"),
+            ("text.reshapeArea", json!({"items": [{"id": bad, "anchors": []}]}), "id"),
+            ("text.reshapePath", id(), "id"),
+            ("text.setPathHandle", id(), "id"),
+            ("text.editRange", id(), "id"),
+            ("text.startList", id(), "id"),
+            ("text.getRange", id(), "id"),
+            ("text.setGlyphAlternate", id(), "id"),
+            ("text.glyphAlternates", id(), "id"),
+            ("text.touchType", id(), "id"),
+            ("text.discardEmpty", id(), "id"),
+            ("text.createInPath", json!({"path": bad}), "path"),
+            ("object.envelope.setMeshPoint", id(), "id"),
+            ("object.mesh.setPointColor", with(json!({"index": 0})), "id"),
+            ("object.mesh.movePoint", with(json!({"index": 0, "x": 0, "y": 0})), "id"),
+            ("object.mesh.movePoints", json!({"items": [{"id": bad, "index": 0}]}), "id"),
+            ("object.mesh.addLine", with(json!({"x": 0, "y": 0})), "id"),
+            ("object.mesh.deletePoint", with(json!({"index": 0})), "id"),
+            ("object.slice.setRect", id(), "id"),
+            ("appearance.transfer", json!({"source": bad, "target": 1}), "source"),
+            ("appearance.transfer", json!({"source": 1, "target": bad}), "target"),
+            ("appearance.copyFrom", json!({"source": bad}), "source"),
+            ("livePaint.strokeEdge", json!({"point": [0, 0], "group": bad}), "group"),
+            ("livePaint.fill", json!({"point": [0, 0], "group": bad}), "group"),
+            ("livePaint.info", json!({"group": bad}), "group"),
+            ("livePaint.info", id(), "id"),
+            ("select.magicWand", id(), "id"),
+        ] {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            // `layer.move` checks an `id` that stands in for `ids` before it runs.
+            let named = e.contains(&format!("`{key}` must be a whole number")) || (cmd == "layer.move" && e.contains("invalid object id"));
+            assert!(named, "{cmd} {p}: {e}");
+        }
+    }
+    for cmd in ["path.close", "layer.target", "text.reshapePath", "object.mesh.movePoint", "select.magicWand"] {
+        let e = s.execute(cmd, &json!({})).unwrap_err().to_string();
+        assert!(e.contains("missing"), "{cmd}: {e}");
+    }
+    assert_eq!(undo(&s), before);
+}
+
+/// A required number given as something other than a number (`"40"`, `true`, `[]`, `{}`) is refused
+/// as the wrong type, naming its key and showing the value as given, not as a missing number; one left
+/// out or given as null is still a missing number. Neither changes the document or records an undo step.
+#[test]
+fn a_malformed_required_number_is_not_reported_as_missing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let with = |base: &serde_json::Value, key: &str, v: Option<serde_json::Value>| {
+        let mut p = base.clone();
+        let o = p.as_object_mut().unwrap();
+        match v {
+            Some(v) => o.insert(key.into(), v),
+            None => o.remove(key),
+        };
+        p
+    };
+    let cases = [
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}), "x"),
+        ("edit.colors.saturate", json!({"intensity": 40}), "intensity"),
+        ("object.envelope.setMeshPoint", json!({"id": 1, "index": 0, "x": 0, "y": 0}), "index"),
+        ("object.envelope.setMeshPoint", json!({"id": 1, "index": 0, "x": 0, "y": 0}), "x"),
+        ("object.mesh.movePoint", json!({"id": 1, "index": 0, "x": 0, "y": 0}), "y"),
+        ("guide.add", json!({"pos": 40}), "pos"),
+    ];
+    for (cmd, base, key) in &cases {
+        for (v, shown) in [(json!("40"), "\"40\""), (json!(true), "true"), (json!([]), "[]"), (json!({}), "{}")] {
+            let p = with(base, key, Some(v));
+            match s.execute(cmd, &p) {
+                Err(EngineError::BadParams { cmd: c, msg }) => {
+                    assert_eq!((c.as_str(), msg), (*cmd, format!("`{key}` must be a number, not {shown}")), "{p}");
+                }
+                other => panic!("{cmd} {p}: {other:?}"),
+            }
+        }
+        for p in [with(base, key, None), with(base, key, Some(json!(null)))] {
+            match s.execute(cmd, &p) {
+                Err(EngineError::BadParams { cmd: c, msg }) => assert_eq!((c.as_str(), msg), (*cmd, format!("missing number `{key}`")), "{p}"),
+                other => panic!("{cmd} {p}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    // A whole JSON number is a number for a fractional parameter.
+    s.execute("guide.add", &json!({"pos": 40})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// A required whole number given as something other than a whole number of 0 or more (`"3"`, `2.5`,
+/// `-1`, `true`, `[]`, `{}`) is refused as the wrong type, naming its key, not as a missing integer; one
+/// left out or given as null is still missing. An optional one left out keeps its default, and one
+/// given as null is refused as the wrong type.
+/// Neither changes the document or records an undo step.
+#[test]
+fn a_malformed_required_integer_is_not_reported_as_missing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let with = |base: &serde_json::Value, key: &str, v: Option<serde_json::Value>| {
+        let mut p = base.clone();
+        let o = p.as_object_mut().unwrap();
+        match v {
+            Some(v) => o.insert(key.into(), v),
+            None => o.remove(key),
+        };
+        p
+    };
+    let refused = |s: &mut Session, cmd: &str, p: &serde_json::Value, want: &str| match s.execute(cmd, p) {
+        Err(EngineError::BadParams { cmd: c, msg }) => assert_eq!((c.as_str(), msg.as_str()), (cmd, want), "{p}"),
+        other => panic!("{cmd} {p}: {other:?}"),
+    };
+    let ends = json!({"sourceDocument": 1, "grab": [0, 0], "at": [0, 0], "ids": [1]});
+    let cases = [
+        ("appearance.setItem", json!({"index": 0}), "index", "missing integer `index`"),
+        ("path.removeAnchor", json!({"id": 1, "anchor": 0}), "anchor", "missing integer `anchor`"),
+        ("path.split", json!({"id": 1, "anchor": 0}), "anchor", "need `anchor` or `segment` + `t`"),
+        ("addon.pen.removePoint", json!({"anchor": 0}), "anchor", "missing integer `anchor`"),
+        ("edit.dropSelection", ends, "sourceDocument", "missing integer `sourceDocument`"),
+        ("document.activate", json!({"index": 0}), "index", "missing index"),
+        ("document.move", json!({"to": 0}), "to", "missing `to`: a non-negative integer"),
+    ];
+    let malformed = [json!("3"), json!(2.5), json!(-1), json!(true), json!([]), json!({})];
+    for (cmd, base, key, missing) in &cases {
+        for v in &malformed {
+            refused(&mut s, cmd, &with(base, key, Some(v.clone())), &format!("`{key}` must be a whole number"));
+        }
+        refused(&mut s, cmd, &with(base, key, None), missing);
+        // `path.split` also takes `segment` + `t`, and `addon.pen.removePoint` reads `anchor` as an
+        // optional index before it reports it missing, so a null is the wrong type there; a
+        // required one given as null is missing.
+        let optional = ["path.split", "addon.pen.removePoint"].contains(cmd);
+        let null = if optional { format!("`{key}` must be a whole number") } else { missing.to_string() };
+        refused(&mut s, cmd, &with(base, key, Some(json!(null))), &null);
+    }
+    // An optional `subpath` given as anything else, null included, is refused the same way; left
+    // out, it is subpath 0 and the command goes on to read `anchor`.
+    let base = json!({"id": 1, "anchor": "3"});
+    for v in malformed.iter().chain([&json!(null)]) {
+        refused(&mut s, "path.removeAnchor", &with(&base, "subpath", Some(v.clone())), "`subpath` must be a whole number");
+    }
+    refused(&mut s, "path.removeAnchor", &with(&base, "subpath", None), "`anchor` must be a whole number");
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    // A whole JSON number is a whole number.
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+}
+
 /// A command that takes the keys of one that isn't checked yet isn't checked either.
 #[test]
 fn a_reference_to_an_unchecked_command_is_unchecked() {
@@ -418,7 +653,10 @@ fn a_batch_checks_its_steps() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(refusal("command.batch", json!({"steps": []})), "unknown parameter `steps`; the command takes: label, commands, artboard");
+    assert_eq!(
+        refusal("command.batch", json!({"steps": []})),
+        "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess"
+    );
 }
 
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
@@ -463,6 +701,156 @@ fn effect_params_are_the_effects_own() {
     s.execute("effect.setParams", &json!({"index": 0, "params": {"radius": 1e9}, "visible": false})).unwrap();
     // No effect at the index: the command says so, not the check.
     assert!(s.check_params("effect.setParams", &json!({"index": 7, "params": {"blurr": 3}})).is_ok());
+}
+
+/// Listed texture frames survive reapplication, while invalid edits leave the document intact.
+#[test]
+fn texture_basis_params_round_trip_and_reject_invalid_edits() {
+    for effect in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        for command in ["effect.apply", "appearance.addEffect"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+            let params = json!({"_textureBasis": [0, 1, -1, 0]});
+            s.execute(command, &json!({"effect": effect, "params": params})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            let reapplied = listed["applied"][0]["effects"][0]["params"].clone();
+            assert_eq!(reapplied["_textureBasis"], params["_textureBasis"]);
+            s.execute(command, &json!({"effect": effect, "params": reapplied})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            assert_eq!(listed["applied"][0]["effects"][1]["params"]["_textureBasis"], params["_textureBasis"]);
+            s.execute("effect.setParams", &json!({"index": 0, "params": {"_textureBasis": [-1, 0, 0, 1]}})).unwrap();
+            let listed = s.execute("effect.list", &json!({})).unwrap();
+            assert_eq!(listed["applied"][0]["effects"][0]["params"]["_textureBasis"], json!([-1, 0, 0, 1]));
+            let doc = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            for basis in [
+                json!(null),
+                json!("frame"),
+                json!([1, 0, 1]),
+                json!([1, 0, 0, 1, 0]),
+                json!([1, false, 0, 1]),
+                json!([1, 2, 2, 4]),
+                json!([0, 0, 0, 0]),
+                json!([1e-320, 0, 0, 1e-320]),
+            ] {
+                for edit in [command, "effect.setParams"] {
+                    let args = if edit == "effect.setParams" {
+                        json!({"index": 0, "params": {"_textureBasis": basis}})
+                    } else {
+                        json!({"effect": effect, "params": {"_textureBasis": basis}})
+                    };
+                    let error = s.execute(edit, &args).unwrap_err().to_string();
+                    assert!(error.contains("_textureBasis"), "{error}");
+                }
+            }
+            assert_eq!(s.doc().unwrap().doc, doc);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+    }
+    assert!(check_effect_params("effect.apply", "blur.gaussian", &json!({"_textureBasis": [1, 0, 0, 1]})).is_err());
+}
+
+/// An effect parameter that only the effect's params description names, with no dialog default,
+/// is held to the type the effect reads: the earlier 3D Perspective and light, Scribble's
+/// `variation` and an Outline Stroke's `width` are numbers, and a Gaussian Blur's `linear` is true
+/// or false. The `style` of Crop Marks is `roman` or `japanese`. Every such key of every effect is
+/// listed, or has a check of its own. A key left out keeps its default.
+#[test]
+fn an_effect_parameter_without_a_default_is_held_to_its_type() {
+    use crate::cmd::params::undefaulted_type;
+    use vectorcraft_render::effects::effect_catalog;
+    // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
+    // an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
+    let own_check = |effect: &str, key: &str| match key {
+        "textureImage" | "name" | "xml" => true,
+        "axes" => effect == "svg.filter",
+        "_textureBasis" => matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer"),
+        "version" => effect.starts_with("warp."),
+        "style" => effect == "cropMarks",
+        "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
+        _ => false,
+    };
+    let mut unlisted = vec![];
+    for e in effect_catalog() {
+        for key in doc_keys(e.params).unwrap().keys {
+            if e.defaults.get(key).is_none() && undefaulted_type(e.id, key).is_none() && !own_check(e.id, key) {
+                unlisted.push(format!("{}.{key}", e.id));
+            }
+        }
+    }
+    assert!(unlisted.is_empty(), "parameters without a default or a listed type: {unlisted:?}");
+    let apply = |effect: &str, params| json!({"effect": effect, "params": params});
+    for (effect, params, why) in [
+        ("threeD.revolve", json!({"perspective": true}), "`perspective` must be a number"),
+        ("threeD.extrude", json!({"lightAzimuth": "30"}), "`lightAzimuth` must be a number"),
+        ("threeD.rotate", json!({"lightElevation": null}), "`lightElevation` must be a number"),
+        ("threeD.inflate", json!({"perspective": "50%"}), "`perspective` must be a number"),
+        ("path.outlineStroke", json!({"width": "10 pt"}), "`width` must be a number"),
+        ("stylize.scribble", json!({"variation": false}), "`variation` must be a number"),
+        ("blur.gaussian", json!({"radius": 2, "linear": 1}), "`linear` must be true or false"),
+        ("cropMarks", json!({"style": "bogus"}), "`style` must be roman or japanese"),
+        ("cropMarks", json!({"style": 1}), "`style` must be roman or japanese"),
+        ("cropMarks", json!({"style": null}), "`style` must be roman or japanese"),
+    ] {
+        assert_eq!(refusal("effect.apply", apply(effect, params.clone())), why, "{effect} {params}");
+        assert_eq!(refusal("appearance.addEffect", apply(effect, params.clone())), why, "{effect} {params}");
+    }
+    for (effect, params) in [
+        ("threeD.revolve", json!({"perspective": 40, "lightAzimuth": 30.5, "lightElevation": 0})),
+        ("path.outlineStroke", json!({"width": 10})),
+        ("stylize.scribble", json!({"variation": 2})),
+        ("blur.gaussian", json!({"linear": true})),
+        ("blur.gaussian", json!({})),
+        ("cropMarks", json!({"style": "japanese"})),
+        ("cropMarks", json!({})),
+    ] {
+        assert!(check_params("effect.apply", &apply(effect, params.clone())).is_ok(), "{effect} {params}");
+    }
+}
+
+/// `effect.apply`, `appearance.addEffect` and `effect.setParams` refuse such a parameter of the
+/// wrong type when they run, and so does a step of a `command.batch` whose effect a step before it
+/// added, with the document and its undo history as they were. A saved step still plays with it,
+/// as with a key the effect no longer takes.
+#[test]
+fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.history.undo.len(), st.doc.clone())
+    };
+    let before = state(&s);
+    let apply = |effect: &str, params| json!({"effect": effect, "params": params});
+    for (id, params, why) in [
+        ("effect.apply", apply("path.outlineStroke", json!({"width": "10 pt"})), "`width` must be a number"),
+        ("appearance.addEffect", apply("blur.gaussian", json!({"linear": 1})), "`linear` must be true or false"),
+        ("effect.apply", apply("threeD.revolve", json!({"perspective": "50"})), "`perspective` must be a number"),
+    ] {
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{id} {params}: {e}");
+        assert_eq!(state(&s), before, "{id} {params}");
+    }
+    let batch = json!({"commands": [
+        {"command": "effect.apply", "params": apply("path.outlineStroke", json!({"width": 3}))},
+        {"command": "effect.setParams", "params": {"index": 0, "params": {"width": "10 pt"}}},
+    ]});
+    let e = s.execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(e.contains("`width` must be a number"), "{e}");
+    assert_eq!(state(&s), before);
+    s.execute("effect.apply", &apply("path.outlineStroke", json!({"width": 3}))).unwrap();
+    let applied = state(&s);
+    for params in [json!({"width": "10 pt"}), json!({"width": null}), json!({"width": true})] {
+        let e = s.execute("effect.setParams", &json!({"index": 0, "params": params.clone()})).unwrap_err().to_string();
+        assert!(e.contains("`width` must be a number"), "{params}: {e}");
+        assert_eq!(state(&s), applied, "{params}");
+    }
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"width": 4}})).unwrap();
+    s.replay("effect.setParams", &json!({"index": 0, "params": {"retired": "x", "width": "10 pt"}})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layers[0].children().unwrap()[0].appearance.effects[0].params["width"], json!("10 pt"));
 }
 
 /// The Transform effect (`distort.transform`) is held to its params description: `effect.apply`
@@ -518,5 +906,465 @@ fn journal_entries_pass_the_check() {
     assert!(s.journal.iter().count() >= 5);
     for (id, params) in s.journal.iter() {
         assert!(check_params(id, params).is_ok(), "{id} {params}");
+    }
+}
+
+/// An index of a path, type, panel, library, style or ruler command given as something other than a
+/// whole number of 0 or more (`"3"`, `2.5`, `-1`, `true`, `[]`, `{}`, `null`) is refused as the
+/// wrong type, naming its key. A required one is not reported as missing, and an optional one
+/// (`subpath` of `path.appendAnchor`, `path.close` and `path.reverse`, `artboard` of the ruler origin
+/// commands) is not read as its default. A required one left out is still missing, and an optional
+/// one left out keeps its default. Neither changes the document or records an undo step.
+#[test]
+fn a_malformed_index_is_not_missing_or_its_default() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = s.execute("path.create", &json!({"d": "M0 0 L10 0 M20 0 L30 0"})).unwrap()["id"].clone();
+    s.execute("library.create", &json!({"name": "Brand"})).unwrap();
+    s.execute("library.createGroup", &json!({"name": "Warm"})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let with = |base: &serde_json::Value, key: &str, v: Option<serde_json::Value>| {
+        let mut p = base.clone();
+        let o = p.as_object_mut().unwrap();
+        match v {
+            Some(v) => o.insert(key.into(), v),
+            None => o.remove(key),
+        };
+        p
+    };
+    let refused = |s: &mut Session, cmd: &str, p: &serde_json::Value, want: &str| match s.execute(cmd, p) {
+        Err(EngineError::BadParams { cmd: c, msg }) => assert_eq!((c.as_str(), msg.as_str()), (cmd, want), "{p}"),
+        other => panic!("{cmd} {p}: {other:?}"),
+    };
+    let malformed = [json!("3"), json!(2.5), json!(-1), json!(true), json!([]), json!({}), json!(null)];
+    let handle = json!({"id": id, "x": 5, "y": 5});
+    let required = [
+        ("path.setHandle", handle.clone(), "anchor", "missing anchor"),
+        ("path.moveAnchor", handle.clone(), "anchor", "missing anchor"),
+        ("path.insertAnchor", json!({"id": id}), "segment", "missing segment"),
+        ("text.setPathHandle", handle.clone(), "anchor", "missing anchor"),
+        ("artboard.reorder", json!({"index": 0}), "to", "missing to"),
+        ("library.moveGroup", json!({"group": "Warm"}), "to", "missing `to` (an index)"),
+        ("graphicStyle.move", json!({"name": "Default"}), "to", "missing `to` (an index)"),
+    ];
+    for (cmd, base, key, missing) in &required {
+        for v in &malformed {
+            refused(&mut s, cmd, &with(base, key, Some(v.clone())), &format!("`{key}` must be a whole number"));
+        }
+        refused(&mut s, cmd, &with(base, key, None), missing);
+    }
+    let optional = [
+        ("path.appendAnchor", handle.clone(), "subpath"),
+        ("path.close", json!({"id": id}), "subpath"),
+        ("path.reverse", json!({"ids": [id]}), "subpath"),
+        ("document.rulerOrigin", json!({}), "artboard"),
+        ("document.setRulerOrigin", json!({"x": 5, "y": 5}), "artboard"),
+        ("document.resetRulerOrigin", json!({}), "artboard"),
+    ];
+    for (cmd, base, key) in &optional {
+        for v in &malformed {
+            refused(&mut s, cmd, &with(base, key, Some(v.clone())), &format!("`{key}` must be a whole number"));
+        }
+    }
+    // A whole number that names no artboard is still out of range.
+    refused(&mut s, "document.resetRulerOrigin", &json!({"artboard": 1}), "index out of range");
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    // Left out, an optional one keeps its default.
+    for (cmd, base, key) in &optional {
+        let p = with(base, key, None);
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    }
+}
+
+/// A square path from (0, 0) to (100, 100), selected → the session and its id.
+fn square() -> (Session, u64) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": 0})).unwrap();
+    let id = s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 100 L0 100 Z"})).unwrap()["id"].as_u64().unwrap();
+    (s, id)
+}
+
+/// The anchors of path `id`.
+fn anchors(s: &Session, id: u64) -> Vec<(f64, f64)> {
+    let path = s.doc().unwrap().doc.node(crate::NodeId(id)).and_then(|n| n.path_data().cloned()).unwrap();
+    path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| (a.p.x, a.p.y))).collect()
+}
+
+/// An explicit null for an optional switch, number, string or list of objects is refused with an
+/// error naming the key, and changes nothing; only a key left out takes the default.
+#[test]
+fn an_explicit_null_is_refused_and_only_an_omitted_key_takes_the_default() {
+    let (mut s, id) = square();
+    let undo = s.doc().unwrap().history.undo.len();
+    let refused = |s: &mut Session, cmd: &str, p: serde_json::Value, want: &str| match s.execute(cmd, &p) {
+        Err(e) => assert!(e.to_string().contains(want), "{cmd} {p}: {e}"),
+        Ok(r) => panic!("{cmd} {p} ran: {r}"),
+    };
+    refused(&mut s, "path.insertAnchor", json!({"id": id, "segment": 0, "selectAnchor": null}), "`selectAnchor` must be true or false");
+    refused(&mut s, "path.insertAnchor", json!({"id": id, "segment": 0, "t": null}), "`t` must be a number, not null");
+    refused(&mut s, "select.similar", json!({"by": null}), "`by` must be a string");
+    refused(&mut s, "object.setPixelAligned", json!({"ids": null}), "ids must be an array");
+    assert_eq!(anchors(&s, id).len(), 4, "a refused call changes nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nor records an undo step");
+    // Left out, `t` is 0.5: the new anchor is halfway along the first side.
+    s.execute("path.insertAnchor", &json!({"id": id, "segment": 0})).unwrap();
+    assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
+}
+
+/// A null `onLayer` keeps its own meaning: the shape is drawn normally on the active layer, outside
+/// the group in isolation mode, and isolation mode is still on afterwards.
+#[test]
+fn a_null_on_layer_draws_normally_outside_an_isolated_group() {
+    let (mut s, id) = square();
+    let g = s.execute("object.group", &json!({"ids": [id]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let rect = json!({"x": 200, "y": 0, "width": 10, "height": 10, "onLayer": null});
+    let made = s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap();
+    let d = s.doc().unwrap();
+    assert_ne!(d.doc.parent_of(crate::NodeId(made)), Some(crate::NodeId(g)), "drawn outside the isolated group");
+    assert_eq!(d.isolation, Some(crate::NodeId(g)), "isolation mode stays on");
+}
+
+/// A null `parent` moves a nested layer to the top level.
+#[test]
+fn a_null_parent_moves_a_nested_layer_to_the_top_level() {
+    let (mut s, _) = square();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = s.execute("layer.newSublayer", &json!({"name": "Sub"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(crate::NodeId(sub)), Some(layer));
+    s.execute("node.move", &json!({"id": sub, "parent": null, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(crate::NodeId(sub)), None);
+}
+
+/// A saved step recorded with an explicit null, as older versions accepted it, still plays: the
+/// null reads as the key left out, alone and as a step of a batch.
+#[test]
+fn a_saved_step_with_a_null_still_plays() {
+    let (mut s, id) = square();
+    s.replay("path.insertAnchor", &json!({"id": id, "segment": 0, "t": null, "selectAnchor": null})).unwrap();
+    assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
+    let step = json!({"command": "path.insertAnchor", "params": {"id": id, "segment": 2, "t": null}});
+    s.replay("command.batch", &json!({"commands": [step]})).unwrap();
+    assert_eq!(anchors(&s, id).len(), 6);
+    // The same steps run live are refused.
+    assert!(s.execute("command.batch", &json!({"commands": [step]})).is_err());
+    assert_eq!(anchors(&s, id).len(), 6);
+}
+
+/// Local readers share the live-null contract, including mixed requests that could otherwise edit.
+#[test]
+fn local_null_readers_reject_before_editing_and_keep_saved_defaults() {
+    let cases = [
+        ("object.setProps", json!({"opacity": 50, "name": null}), "name"),
+        ("object.setProps", json!({"opacity": 50, "blend": null}), "blend"),
+        ("object.setProps", json!({"opacity": 50, "data": null}), "data"),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi", "leadingModel": null}), "leadingModel"),
+        ("artboard.new", json!({"side": null}), "side"),
+        ("paint.setFill", json!({"color": "#0000ff", "opacity": null}), "opacity"),
+        ("select.color", json!({"fill": null, "stroke": "#000000"}), "fill"),
+        ("select.key", json!({"guide": null}), "guide"),
+        ("addon.shapes.configure", json!({"radius": 5, "arcMode": null}), "arcMode"),
+        ("addon.shapes.configure", json!({"radius": 5, "radii": null}), "radii"),
+        ("recolor.reduce", json!({"colors": null}), "colors"),
+        ("recolor.reduce", json!({"method": null}), "method"),
+        ("recolor.reduce", json!({"limitTo": null}), "limitTo"),
+        ("recolor.reduce", json!({"preserve": null}), "preserve"),
+        ("recolor.apply", json!({"map": {"#ff0000": "#0000ff"}, "globalAdjust": null}), "globalAdjust"),
+        ("object.vectorHalftone", json!({"color": null}), "color"),
+        ("paint.setFill", json!({"swatch": "Null test", "tint": null}), "tint"),
+        ("object.rasterize", json!({"clipBounds": null}), "clipBounds"),
+        ("object.rasterize", json!({"antiAlias": null}), "antiAlias"),
+        ("object.rasterize", json!({"padding": null}), "padding"),
+        ("object.rasterize", json!({"colorModel": null}), "colorModel"),
+        ("object.rasterize", json!({"clippingMask": null}), "clippingMask"),
+        ("file.place", json!({"name": "a.txt", "dataBase64": "SGk=", "text": {"replaceSpaces": null}}), "replaceSpaces"),
+    ];
+    let mut accepted = Vec::new();
+    for (command, params, key) in cases {
+        let (mut s, id) = square();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Null test", "color": "#0000ff"})).unwrap();
+        let snapshot = |s: &Session| {
+            let st = s.doc().unwrap();
+            (st.doc.clone(), st.history.undo.len(), st.history.redo.len(), st.revision, st.selection.clone())
+        };
+        let before = snapshot(&s);
+        let error = match s.execute(command, &params) {
+            Err(error) => error.to_string(),
+            Ok(_) => {
+                accepted.push(format!("{command}: {key}"));
+                continue;
+            }
+        };
+        assert!(error.contains(key), "{command} {params}: {error}");
+        assert!(snapshot(&s) == before, "{command}: refused without an edit");
+        // Saved nulls do exactly what omitted keys do, including nested options.
+        let mut omitted = params.clone();
+        if command == "file.place" {
+            omitted["text"].as_object_mut().unwrap().remove(key);
+        } else {
+            omitted.as_object_mut().unwrap().remove(key);
+        }
+        let saved = s.replay(command, &params).unwrap();
+        let saved_doc = s.doc().unwrap().doc.clone();
+        let (mut other, other_id) = square();
+        assert_eq!(other_id, id);
+        other.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        other.execute("swatch.new", &json!({"name": "Null test", "color": "#0000ff"})).unwrap();
+        let live = other.execute(command, &omitted).unwrap();
+        assert_eq!(saved, live, "{command}: same result with omitted keys");
+        assert!(saved_doc == other.doc().unwrap().doc, "{command}: same artwork with omitted keys");
+    }
+    assert!(accepted.is_empty(), "live null was accepted: {accepted:?}");
+}
+
+#[test]
+fn local_text_null_readers_reject_mixed_edits_and_replay() {
+    // Exercise each local formatting reader, rather than accepting a generic "nothing to change".
+    let keys = [
+        "mojikumi",
+        "kinsoku",
+        "kinsokuType",
+        "direction",
+        "leadingModel",
+        "burasagari",
+        "kashida",
+        "singleWordJustification",
+        "autoLeading",
+        "composer",
+        "antiAlias",
+        "charDirection",
+        "warichuLines",
+        "warichuGap",
+        "warichuAlign",
+        "tcyUpDown",
+        "akiLeft",
+        "tsume",
+        "digits",
+        "glyphForm",
+        "language",
+        "fontAxes",
+        "charAlign",
+        "fontHeightReference",
+        "listLevel",
+        "startNumber",
+    ];
+    let (mut s, _) = square();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 30, "text": "ab"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let snapshot = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.revision)
+    };
+    for key in keys {
+        let before = snapshot(&s);
+        let params = json!({"leftIndent": 30, key: null});
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{key}: {error}");
+        assert!(snapshot(&s) == before, "{key}: no edit or undo step");
+        s.replay("text.setFormat", &params).unwrap();
+    }
+    for (command, params, key) in [
+        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "features": null, "size": 20}), "features"),
+        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "featureChanges": null, "size": 20}), "featureChanges"),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "code"),
+        ("text.touchType", json!({"id": id, "start": 1, "dx": null, "dy": -2}), "dx"),
+        ("text.touchType", json!({"id": id, "start": 1, "dx": 2, "dy": null}), "dy"),
+    ] {
+        let before = snapshot(&s);
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{command}: {error}");
+        assert!(snapshot(&s) == before, "{command}: no edit or undo step");
+        s.replay(command, &params).unwrap();
+    }
+}
+
+#[test]
+fn saved_effect_alias_keeps_loose_paths_separate() {
+    for saved in [false, true] {
+        for alias in [false, true] {
+            let (mut s, a) = square();
+            let b = s.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+            let params = if alias { json!({"id": "pathfinder.add"}) } else { json!({"effect": "pathfinder.add"}) };
+            let result = if saved { s.replay("effect.apply", &params) } else { s.execute("effect.apply", &params) }.unwrap();
+            let d = &s.doc().unwrap().doc;
+            if alias {
+                assert!(result.get("grouped").is_none());
+                for id in [a, b] {
+                    assert_eq!(d.node(crate::NodeId(id)).unwrap().appearance.effects.len(), 1);
+                }
+            } else {
+                assert_eq!(result["grouped"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_wrap_null_options_read_back_without_overwriting_other_objects() {
+    let (mut s, a) = square();
+    let b = s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    for (id, offset) in [(a, 10), (b, 20)] {
+        s.execute("object.textWrap.options", &json!({"ids": [id], "offset": offset})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"offset": null, "invert": null});
+    s.replay("object.textWrap.options", &params).unwrap();
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(s.execute("object.textWrap.options", &params).is_err());
+    assert!(s.doc().unwrap().doc == before);
+}
+
+#[test]
+fn saved_same_appearance_can_be_reselected_without_null_item() {
+    for item in [json!(null), json!(1)] {
+        let (mut s, a) = square();
+        s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.replay("select.same.appearanceAttribute", &json!({"item": item})).unwrap();
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert_eq!(selected.len(), 2);
+        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params;
+        assert_eq!(params.get("item"), if item.is_null() { None } else { Some(&item) });
+        s.execute("select.reselect", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+    }
+}
+
+#[test]
+fn touch_type_null_movement_is_rejected_before_a_character_changes() {
+    let (mut s, _) = square();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 30, "text": "ab"})).unwrap()["id"].as_u64().unwrap();
+    for (key, other) in [("dx", "dy"), ("dy", "dx")] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"id": id, "start": 1, key: null, other: 2});
+        let error = s.execute("text.touchType", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        s.replay("text.touchType", &params).unwrap();
+    }
+}
+
+#[test]
+fn saved_selection_filters_can_be_reselected_without_null_options() {
+    for (command, params, key) in [
+        ("select.color", json!({"fill": "#ff0000", "stroke": null}), "stroke"),
+        ("select.byNote", json!({"note": "tag", "caseSensitive": null}), "caseSensitive"),
+    ] {
+        let (mut s, _) = square();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("attributes.set", &json!({"note": "tag"})).unwrap();
+        s.replay(command, &params).unwrap();
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert!(!selected.is_empty());
+        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().params.get(key).is_none());
+        s.execute("select.reselect", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+        assert!(s.execute(command, &params).is_err());
+    }
+}
+
+#[test]
+fn effect_alias_keeps_object_default_and_explicit_items() {
+    for saved in [false, true] {
+        for alias in [false, true] {
+            for item in [None, Some(json!(null)), Some(json!(0)), Some(json!(999))] {
+                let (mut s, id) = square();
+                s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+                let mut params = if alias { json!({"id": "blur.gaussian"}) } else { json!({"effect": "blur.gaussian"}) };
+                params["params"] = json!({"radius": 3});
+                if let Some(item) = &item {
+                    params["item"] = item.clone();
+                }
+                let before = s.doc().unwrap().doc.clone();
+                let undo = s.doc().unwrap().history.undo.len();
+                let result = if saved { s.replay("effect.apply", &params) } else { s.execute("effect.apply", &params) };
+                if item == Some(json!(999)) {
+                    assert!(result.is_err());
+                    assert!(s.doc().unwrap().doc == before);
+                    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+                    continue;
+                }
+                result.unwrap();
+                let appearance = &s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance;
+                let top = item.as_ref().map_or(alias, serde_json::Value::is_null);
+                assert_eq!(appearance.effects.is_empty(), !top, "alias={alias}, saved={saved}, item={item:?}");
+                assert_eq!(appearance.items[0].effects().is_empty(), top);
+            }
+        }
+    }
+}
+
+#[test]
+fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
+    for (command, direction) in [("object.distribute", "horizontal"), ("object.distributeSpacing", "axis")] {
+        let setup = || {
+            let (mut s, a) = square();
+            let b = s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            let c = s.execute("shape.rectangle", &json!({"x": 500, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
+            s
+        };
+        let mut s = setup();
+        let params = json!({direction: if direction == "axis" { "horizontal" } else { "left" }});
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        for value in [json!(null), json!("10"), json!({})] {
+            let mut invalid = params.clone();
+            invalid["spacing"] = value;
+            let error = s.execute(command, &invalid).unwrap_err().to_string();
+            assert!(error.contains("spacing"), "{error}");
+            assert!(s.doc().unwrap().doc == before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+        let mut saved = params.clone();
+        saved["spacing"] = json!(null);
+        s.replay(command, &saved).unwrap();
+        let mut live = setup();
+        live.execute(command, &params).unwrap();
+        assert!(s.doc().unwrap().doc == live.doc().unwrap().doc);
+        assert!(s.doc().unwrap().doc != before);
+        let mut explicit = setup();
+        let mut params = params;
+        params["spacing"] = json!(10);
+        explicit.execute(command, &params).unwrap();
+        assert!(explicit.doc().unwrap().doc != before);
+    }
+}
+
+#[test]
+fn paint_defaults_refuse_null_targets_before_changing_state() {
+    for command in ["paint.setFill", "paint.setStroke"] {
+        for key in ["id", "ids"] {
+            for defaults_only in [false, true] {
+                let (mut s, _) = square();
+                if !defaults_only {
+                    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+                }
+                let mut params = json!({"color": "#123456", key: null});
+                if defaults_only {
+                    params["defaultsOnly"] = json!(true);
+                }
+                let before = s.doc().unwrap().doc.clone();
+                let paint = s.paint.clone();
+                let undo = s.doc().unwrap().history.undo.len();
+                let error = s.execute(command, &params).unwrap_err().to_string();
+                assert!(error.contains(key), "{error}");
+                assert!(s.doc().unwrap().doc == before);
+                assert_eq!(s.paint, paint);
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+                s.replay(command, &params).unwrap();
+                assert_ne!(s.paint, paint);
+                assert!(s.doc().unwrap().doc == before);
+            }
+        }
     }
 }

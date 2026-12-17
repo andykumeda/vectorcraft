@@ -51,12 +51,20 @@ pub fn symbols_note() -> String {
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
-/// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller.
+/// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
+/// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
+/// the sink in effect here ([`crate::cancel::scope`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let carried = crate::cancel::carried();
         let threaded = std::thread::scope(|s| {
-            let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, &f).ok()?;
+            let (relay, handover) = crate::cancel::relay();
+            let f = &f;
+            let thread =
+                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
+            // Returns once the thread has ended.
+            handover.pass_on();
             Some(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         });
         if let Some(done) = threaded {
@@ -249,6 +257,45 @@ fn heights(doc: &Document) -> Heights<'_> {
 /// Can't `used`, by an object `depth` deep, be drawn there?
 fn undrawable(heights: &Heights, used: Def, depth: usize) -> bool {
     heights.get(&used).is_some_and(|h| h.is_none_or(|h| depth + h > MAX_DRAWN_DEPTH))
+}
+
+/// How deep the art of a document's symbols and patterns draws, to measure objects that use them
+/// outside the document's layers ([`Self::deepest`]).
+#[derive(Clone, Debug, Default)]
+pub struct DrawnHeights {
+    symbols: HashMap<String, usize>,
+    patterns: HashMap<String, usize>,
+}
+
+impl DrawnHeights {
+    /// The heights of `doc`'s symbols and patterns, as [`Document::too_deep`] counts them: the art
+    /// is 1 deep, and what it uses is counted under it. A symbol or pattern that uses itself, or
+    /// draws deeper than [`MAX_DRAWN_DEPTH`], has none.
+    pub fn of(doc: &Document) -> Self {
+        let mut out = Self::default();
+        for ((pattern, name), h) in heights(doc) {
+            if let Some(h) = h {
+                let map = if pattern { &mut out.patterns } else { &mut out.symbols };
+                map.insert(name.to_string(), h);
+            }
+        }
+        out
+    }
+
+    /// The deepest `n`, placed `depth` deep, draws: its own objects and the art of their opacity
+    /// masks, and under the objects the art of the symbols and patterns they use. A use of a
+    /// symbol or pattern without a height ([`Self::of`]) counts as the object alone. `n`'s own
+    /// nesting may pass [`MAX_DEPTH`]. Without recursion.
+    pub fn deepest(&self, n: &Node, depth: usize) -> usize {
+        let mut out = depth;
+        let mut stack = vec![(n, depth)];
+        while let Some((n, d)) = stack.pop() {
+            let used = uses(n).filter_map(|(pattern, name)| if pattern { self.patterns.get(name) } else { self.symbols.get(name) }).max();
+            out = out.max(d + used.copied().unwrap_or(0));
+            stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| (&**c, d + 1)));
+        }
+        out
+    }
 }
 
 /// Take out of `nodes` (each `depth` deep) the uses `bad` picks (given the depth of the object):
@@ -574,6 +621,7 @@ mod tests {
             d.limit_depth_noting(&mut warnings);
             assert_eq!(warnings, [symbols_note()]);
             assert!(!d.too_deep(None), "{count} {last}");
+            assert_eq!(d.symbols.len(), count, "every symbol is kept");
             assert!(d.symbols.iter().all(|s| s.art.children().is_some()), "the art is still a group");
         }
         // An edit that makes one hold itself is seen, whatever else stayed as it was.
@@ -622,5 +670,24 @@ mod tests {
         d.patterns.push(crate::PatternDef::new("p", vec![painted(2, "q")]));
         d.patterns.push(crate::PatternDef::new("q", vec![painted(3, "none")]));
         assert!(!d.too_deep(None) && !d.limit_depth());
+    }
+
+    #[test]
+    fn drawn_heights_measure_objects_outside_the_layers() {
+        // s0 holds s1 two groups deep, which holds s2, which holds an instance of nothing known:
+        // s2 draws 3 deep, s1 6 and s0 9.
+        let d = symbols(3, 2, "none");
+        let heights = DrawnHeights::of(&d);
+        let on_layer = instance(1, "s0");
+        assert_eq!(heights.deepest(&on_layer, 2), 2 + 9);
+        // An object's own nesting and its mask's art count past MAX_DEPTH.
+        let mut deep = Node::group(NodeId(5), vec![nested(MAX_DEPTH + 10)]);
+        deep.extras_mut().mask = Some(Box::new(OpacityMask::new((*instance(6, "s2")).clone(), true)));
+        assert_eq!(heights.deepest(&deep, 1), 1 + 1 + MAX_DEPTH + 10);
+        let shallow = Node::group(NodeId(5), vec![instance(7, "s1")]);
+        assert_eq!(heights.deepest(&shallow, 100), 101 + 6);
+        // A symbol that holds itself has no height, so its instance counts alone.
+        let looped = DrawnHeights::of(&symbols(2, 1, "s0"));
+        assert_eq!(looped.deepest(&instance(1, "s0"), 2), 2);
     }
 }
