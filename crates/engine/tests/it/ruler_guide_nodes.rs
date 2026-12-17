@@ -18,7 +18,7 @@ fn rect(s: &mut Session, x: f64) -> NodeId {
 /// A ruler guide added on top of `layer`'s contents.
 fn guide(s: &mut Session, layer: NodeId, pos: f64) -> NodeId {
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, artboard: None });
+    let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, angle: 0.0, artboard: None });
     d.insert(Some(layer), usize::MAX, g).unwrap()
 }
 
@@ -103,10 +103,12 @@ fn ruler_guides_are_not_art_to_select_paint_or_inspect() {
     let layer_row = s.execute("document.inspect", &json!({"ids": [layer.0]})).unwrap();
     let listed = layer_row.to_string();
     assert!(guides.iter().all(|g| !listed.contains(&format!("\"id\":{}", g.0))), "{listed}");
-    // Unlock All does not reach a locked guide.
+    // Unlock All unlocks a guide locked on its own and selects it as a guide, not as art.
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(guides[0]).unwrap().locked = true;
     s.execute("object.unlockAll", &json!({})).unwrap();
-    assert!(s.doc().unwrap().doc.node(guides[0]).unwrap().locked);
+    let st = s.doc().unwrap();
+    assert!(!st.doc.node(guides[0]).unwrap().locked);
+    assert_eq!((st.selection.guides.clone(), st.selection.objects.clone()), (vec![guides[0]], vec![]));
 }
 
 #[test]
@@ -170,7 +172,7 @@ fn a_ruler_guide_stays_directly_in_a_layer() {
     // So do the document's own insert and move.
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     assert!(d.move_node(guides[1], Some(group), 0).is_err());
-    let loose = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None });
+    let loose = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 3.0, angle: 0.0, artboard: None });
     assert!(d.insert(Some(group), 0, loose.clone()).is_err());
     assert!(d.insert(None, 0, loose.clone()).is_err());
     assert_eq!(d.ruler_guides().iter().filter_map(|g| g.id).collect::<Vec<_>>(), guides);
@@ -267,7 +269,7 @@ fn undated(bytes: &[u8]) -> Vec<u8> {
 
 /// The bytes of each export format (PDF without the embedded native document, which keeps the
 /// guides, and without its dates), and the box Fit All in Window fits (the art and every artboard).
-fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<vectorcraft_geom::Rect>) {
+fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<craft_geom::Rect>) {
     let files = [json!({"format": "svg"}), json!({"format": "pdf", "preserveEditing": false}), json!({"format": "png"}), json!({"format": "psd"})]
         .iter()
         .map(|p| {

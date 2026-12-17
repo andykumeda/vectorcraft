@@ -73,7 +73,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, settings: bool) 
         .and_then(|(uid, _)| app.session.documents().iter().find(|doc| doc.uid == uid))
         .map(|doc| doc.title())
         .unwrap_or_else(|| "No document".into());
-    let language = crate::i18n::current().code();
+    let language = crate::i18n::LangExt::code(crate::i18n::current());
     if let Some(controller) = &mut app.assistant.remote.controller {
         if app.assistant.remote.generation != controller.generation() {
             app.assistant.remote.generation = controller.generation();
@@ -94,6 +94,14 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, settings: bool) 
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         controller.show(ui);
+        // The framework gives a text field's chords (Select All, Copy, Paste, Undo) to the field only when the
+        // focused widget keeps egui's text state. The panel is drawn by the helper, so its field has none.
+        if controller.owns_keyboard()
+            && let Some(id) = ui.memory(|memory| memory.focused())
+            && egui::text_edit::TextEditState::load(ui.ctx(), id).is_none()
+        {
+            egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+        }
     }
 }
 
@@ -329,22 +337,15 @@ fn choose_files(app: &mut VectorcraftApp) -> Result<(), String> {
         return Err("Finish the current file dialog first.".into());
     }
     let epoch = app.assistant.epoch;
-    crate::picks::button(app, move |app| {
-        if app.assistant.epoch != epoch || !app.assistant.open {
-            return;
+    let current = move |app: &VectorcraftApp| app.assistant.epoch == epoch && app.assistant.open;
+    let request = craft::host::PickRequest::open_many("assistant");
+    crate::file_asks::ask_while(app, request, crate::file_asks::Owner::Free, current, |app, picked| {
+        let craft::host::Picked::Paths(paths) = picked else { return Ok(json!({"added": 0})) };
+        let controller = app.assistant.remote.controller.as_mut().ok_or("The shared assistant is not ready")?;
+        for path in &paths {
+            controller.command("add_file", json!(path.to_string_lossy())).map_err(|error| error.to_string())?;
         }
-        if let Some(path) = crate::picks::open(app, &crate::FilePick::default()) {
-            let result = app
-                .assistant
-                .remote
-                .controller
-                .as_mut()
-                .ok_or_else(|| "The shared assistant is not ready".to_string())
-                .and_then(|controller| controller.command("add_file", json!(path)));
-            if let Err(error) = result {
-                app.assistant.widget.error = Some(error.to_string());
-            }
-        }
+        Ok(json!({"added": paths.len()}))
     });
     Ok(())
 }

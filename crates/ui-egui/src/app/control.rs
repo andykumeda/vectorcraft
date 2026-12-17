@@ -1,226 +1,258 @@
-use super::{
-    MAX_PENDING_SCREENSHOTS, MAX_SCREENSHOT_BYTES, MAX_SCREENSHOT_TOTAL_BYTES, PendingScreenshot, QueuedScreenshot, SCREENSHOT_TIMEOUT_MS,
-    VectorcraftApp, canvas, file_access, json, now_ms,
-};
+use craft::automation::ControlChannel;
+use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
+use craft::ui::runtime::windows::WindowHost;
+use serde_json::json;
+use vectorcraft_engine::file_access::AutomationRoots;
+
+use super::{VectorcraftApp, file_access};
 use crate::control;
+use crate::services::WriteFn;
+
+/// Writes a capture's PNG where the app's file authority allows: through the host's writer, inside
+/// the automation roots. An error shows the `path` sent as its file name only when it lies outside
+/// the read root, as every reply does (`hiding`).
+fn write_automation_file(
+    roots: Option<&std::sync::Arc<AutomationRoots>>,
+    write: &mut Option<WriteFn>,
+    hiding: &control::Hiding,
+    path: &str,
+    png: &[u8],
+) -> Result<(), String> {
+    file_access::confine(roots, || {
+        let written = match write {
+            Some(write) => write(path, png),
+            None => Err("no writer configured".to_owned()),
+        };
+        written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))
+    })
+}
 
 impl VectorcraftApp {
-    pub(crate) fn drain_control(&mut self, ctx: &egui::Context) {
-        let rx = self.control_rx.take();
-        let mut handled = 0;
-        while handled < control::MAX_CONTROL_REQUESTS_PER_FRAME {
-            let Some(req) = self
-                .deferred_control
-                .take()
-                .or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok()))
-                .or_else(|| self.assistant_control_rx.try_recv().ok())
-            else {
-                break;
-            };
-            // Synthetic input sent before this tool action was dropped (see
-            // `discard_stale_injected_batch`): it would reach the tool without that input.
-            let tool_action = matches!(req.method.as_str(), "ui.pointer" | "ui.tool.select");
-            if tool_action && req.made_before(self.synthetic_dropped_before) {
-                // One its caller gave up is skipped without counting toward this frame's limit.
-                if req.claim() {
-                    handled += 1;
-                    let _ = req.reply.send(json!({
-                        "ok": false,
-                        "error": "input sent before this tool action was dropped because the document, dialog or focus changed"
-                    }));
-                }
+    /// Once per host iteration: answers the finished captures and runs the control requests the
+    /// transport queued, each inside the automation roots. The requests that wait for injected
+    /// input are answered by [`Self::poll_input`].
+    pub(crate) fn run_control(&mut self, ctx: &egui::Context) {
+        if self.channel.is_none() {
+            return;
+        }
+        let host = WindowHost::of(ctx);
+        let document = self.document_identity();
+        let now = self.instant();
+        let finished = self.channel.as_mut().map_or_else(Vec::new, |channel| {
+            channel.captures.note_windows(&host, document);
+            channel.captures.drain(now, document)
+        });
+        self.finish_captures(finished);
+        crate::assistant::withdraw_stale_input(self, &host);
+        let settle = settle_ms(ctx.global_style().animation_time);
+        let mut handled = 0usize;
+        let mut waiting_for_first_draw = false;
+        while let Some((req, binding)) = self.next_control() {
+            // A request held past its deadline is answered as one still queued then.
+            if req.deadline.is_some_and(|deadline| self.instant() >= deadline) {
+                let _ = req.reply.send(json!({"ok": false, "error": craft::automation::control::expired_error()}));
                 continue;
             }
-            // Do not mix an assistant's bound synthetic sequence with another request's input.
-            if !req.given_up()
-                && (req.assistant_epoch.is_some() || self.assistant_input_guard.is_some())
-                && (!self.synthetic.is_empty() || self.synthetic_injected)
-            {
-                self.deferred_control = Some(req);
-                ctx.request_repaint();
-                break;
-            }
-            // `ui.pointer` and `ui.tool.select` act at once, while `ui.key` and other synthetic
-            // input reach the tool in a later UI pass. Wait for that earlier input, so a key
-            // pressed during a drag reaches its tool before a pointer event or tool switch.
-            // One its caller gave up meanwhile is dropped below instead of holding back the rest.
-            if tool_action && !req.given_up() && (!self.synthetic.is_empty() || self.synthetic_injected) {
-                self.deferred_control = Some(req);
-                ctx.request_repaint();
-                break;
-            }
-            // Its caller stopped waiting (the app was busy or its window not drawn for too long)
-            // and was told it won't run: an edit applied now would come from nowhere (#1725).
-            if !req.claim() {
-                continue;
-            }
-            handled += 1;
+            // A request of the assistant runs only for the document window it was authorized for.
             #[cfg(not(target_arch = "wasm32"))]
-            if req.assistant_cancel.as_ref().is_some_and(craft_ai_native::Cancellation::is_cancelled) {
-                let _ = req.reply.send(json!({"ok": false, "error": "assistant request was cancelled before execution"}));
+            if let Some(Err(why)) = binding.as_ref().map(|binding| binding.check(self)) {
+                let _ = req.reply.send(json!({"ok": false, "error": why}));
                 continue;
             }
-            if req.assistant_epoch.is_some_and(|epoch| epoch != self.assistant.epoch) {
-                let _ = req.reply.send(json!({"ok": false, "error": "the assistant panel was closed or reopened; the request was not run"}));
-                continue;
+            // The assistant's injected input and another request's are not mixed: withdrawing one would take the other.
+            if (binding.is_some() || self.assistant.input.is_some()) && !host.injected_idle() {
+                self.defer_control(req, binding);
+                ctx.request_repaint();
+                break;
             }
-            if req.assistant_views_generation.is_some_and(|generation| generation != self.canvas.windows.views.generation) {
-                let _ = req.reply.send(json!({"ok": false, "error": "the assistant's document views changed; close and reopen the panel"}));
-                continue;
+            // `ui.pointer` and `ui.tool.select` act at once, while `ui.key` and other synthetic input reach the tool
+            // in a later pass: they wait for that earlier input, so a key pressed during a drag reaches its tool first.
+            if matches!(req.method.as_str(), "ui.pointer" | "ui.tool.select") && !host.injected_idle() {
+                self.defer_control(req, binding);
+                ctx.request_repaint();
+                break;
             }
-            if let Some(expected) = req.assistant_window {
-                let current = crate::doc_windows::current(self)
-                    .and_then(|(index, view)| self.session.documents().get(index).map(|document| (document.uid, view)));
-                if current != expected {
-                    let _ = req.reply.send(json!({"ok": false, "error": "the assistant's document window changed; start a new turn"}));
-                    continue;
-                }
+            // An automation request sees every plug-in the launch loads: what it reads or writes
+            // (rendered artwork, file formats, effect lists) would otherwise depend on timing. It
+            // waits in the queue while the frames install them, so the window keeps drawing; one
+            // held past its deadline meanwhile is answered above as expired. The frame's poll of
+            // the loads asks for the next frame.
+            if self.session.plugins_loading() {
+                self.defer_control(req, binding);
+                break;
             }
-            let reply = req.reply.clone();
-            let assistant_input_guard = match (req.assistant_window, req.assistant_epoch, req.assistant_views_generation) {
-                (Some(window), Some(epoch), Some(generation)) => Some((window, epoch, generation)),
-                _ => None,
-            };
-            let synthetic_before = self.synthetic.len();
-            // Guarded per request: a panic must not drop the channel (taken out of `self` above).
-            let roots = self.automation_roots.clone();
-            self.ui.answering_control = true;
-            let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| control::handle(self, ctx, &req)));
-            self.ui.answering_control = false;
-            let guarded_input = self.synthetic.len() > synthetic_before && assistant_input_guard.is_some();
-            if guarded_input {
-                self.assistant_input_guard = assistant_input_guard;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.assistant_input_cancel = req.assistant_cancel.clone();
-                }
+            // Opening a window and capturing it may be queued together, before its first UI pass records
+            // its viewport. Keep queue order and let it draw; the deadline above still bounds the wait.
+            if req.method == "ui.screenshot" && matches!(self.with_control_origin(|app| control::screenshot_viewport(app, &req.params)), Ok(Ok(None)))
+            {
+                waiting_for_first_draw = true;
+                self.defer_control(req, binding);
+                ctx.request_repaint();
+                break;
             }
-            let outcome = match answer {
-                Ok(outcome) => outcome,
+            // Guarded per request: a panic must not stop the requests behind it.
+            let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
+            handled += 1;
+            let reply = match answer {
+                Ok(reply) => reply,
                 Err(msg) => {
-                    self.picks.recover();
                     self.session.set_replaying(false);
                     control::err(format!("internal error: {msg} (please report this bug)"))
                 }
             };
-            match outcome {
-                control::Outcome::Done(v) => {
-                    if guarded_input && v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-                        self.assistant_input_reply = Some((reply, v));
-                    } else {
-                        if guarded_input {
-                            self.synthetic.clear();
-                            self.assistant_input_guard = None;
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                self.assistant_input_cancel = None;
-                            }
-                        }
-                        let _ = reply.send(v);
-                    }
-                }
-                control::Outcome::Screenshot { path, data } => {
-                    // Admit with the shared ceilings (4 requests, 128 MiB each, 256 MiB together)
-                    // before issue, reserving the checked bytes this viewport would need.
-                    match self.screenshot_pixels(ctx) {
-                        Ok((width, height, bytes)) if bytes > MAX_SCREENSHOT_BYTES => {
-                            let _ = reply.send(json!({"ok": false, "error": format!(
-                                "screenshot would use {bytes} bytes ({width}×{height}), over the {MAX_SCREENSHOT_BYTES}-byte limit"
-                            )}));
-                        }
-                        Ok((width, height, bytes)) if data && path.is_none() && bytes > control::MAX_SCREENSHOT_PNG_REPLY_BYTES => {
-                            let _ = reply.send(json!({"ok": false, "error": format!(
-                                "a PNG reply of this {width}×{height} screenshot ({bytes} bytes of pixels) would exceed the {}-byte reply-encoding limit; write it to a path instead",
-                                control::MAX_SCREENSHOT_PNG_REPLY_BYTES
-                            )}));
-                        }
-                        Ok((_, _, _)) if self.pending_screenshots.len() >= MAX_PENDING_SCREENSHOTS => {
-                            let _ = reply.send(json!({"ok": false, "error": format!(
-                                "already {MAX_PENDING_SCREENSHOTS} screenshots are waiting; wait for one to finish"
-                            )}));
-                        }
-                        Ok((width, height, bytes)) if self.screenshot_reserved.saturating_add(bytes) > MAX_SCREENSHOT_TOTAL_BYTES => {
-                            let _ = reply.send(json!({
-                                "ok": false,
-                                "error": format!(
-                                    "screenshots already reserved {} bytes; {bytes} more ({width}×{height}) would pass the {MAX_SCREENSHOT_TOTAL_BYTES}-byte limit",
-                                    self.screenshot_reserved
-                                )
-                            }));
-                        }
-                        Ok((_, _, bytes)) => {
-                            self.screenshot_token += 1;
-                            let id = self.screenshot_token;
-                            let settle = ctx.global_style().animation_time as f64 * 2000.0 + 80.0;
-                            let due_ms = now_ms() + settle;
-                            self.screenshot_reserved = self.screenshot_reserved.saturating_add(bytes);
-                            self.queued_screenshots.push(QueuedScreenshot { id, due_ms, frames: 0 });
-                            let document = self.document_identity();
-                            self.pending_screenshots.push(PendingScreenshot {
-                                id,
-                                path,
-                                data,
-                                reply,
-                                deadline_ms: due_ms + SCREENSHOT_TIMEOUT_MS,
-                                reserved_bytes: bytes,
-                                document,
-                                slot: None,
-                                issued: None,
-                                attempts: 0,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = reply.send(json!({"ok": false, "error": e}));
-                        }
-                    }
-                }
-                control::Outcome::AfterToolEdit { from, to, document } => {
-                    self.pointer_replies.push(control::PendingPointerReply { from, to, document, reply });
-                }
+            let document = self.document_identity();
+            let now = self.instant();
+            if binding.is_some() && matches!(reply, craft::automation::Reply::AfterInput) {
+                self.assistant.input = binding;
             }
+            self.settle_control(req, reply, document, settle, now);
         }
-        if handled == control::MAX_CONTROL_REQUESTS_PER_FRAME {
-            // Leave later requests on the channel and schedule another frame to serve them.
+        // A request above may have closed a dialog whose held OK a confirm waits on.
+        self.poll_held();
+        // A capture is issued only after passes settle it, and an idle window runs none; a hidden
+        // one runs only this logic unless asked to paint. Newly opened targets also need a UI pass
+        // to record their viewport before admission. Its readback finishes only in a later frame,
+        // so frames keep coming until it is answered, as production's did. The app answers a held OK
+        // only in a pass that pumps the dialogs, so frames also keep coming while a confirm waits on one.
+        if waiting_for_first_draw || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending()) || !self.held_confirms.is_empty() {
+            if self.viewport_hidden(ctx) {
+                host.paint_while_hidden();
+            }
+            ctx.request_repaint();
+        } else if handled > 0 && self.session.script_running() {
+            // A request may have answered the dialog a run waits at, which the app idles for: the
+            // next frame takes the answer and the run's next slice.
             ctx.request_repaint();
         }
-        self.control_rx = rx;
+        self.answer_pointer_waits(ctx);
     }
 
-    /// Sends the `ui.pointer` replies that wait for the tool's edit once their events have been
-    /// made and the edit is applied. The canvas checks on the tool each frame it is drawn; this
-    /// checks too, for frames without it.
-    pub(crate) fn answer_pointer_replies(&mut self, ctx: &egui::Context) {
+    /// The next request to run: the one held back, the transport's, then the assistant's own, with what binds that
+    /// one to its document window.
+    fn next_control(&mut self) -> Option<(craft::automation::ControlRequest, Option<crate::assistant::Binding>)> {
+        if let Some(req) = self.deferred_control.take() {
+            return Some((req, self.assistant.deferred.take()));
+        }
+        if let Some(req) = self.channel.as_mut().and_then(ControlChannel::next_request) {
+            return Some((req, None));
+        }
+        crate::assistant::next_request(self)
+    }
+
+    /// Holds `req` back until a later frame, with its binding.
+    fn defer_control(&mut self, req: craft::automation::ControlRequest, binding: Option<crate::assistant::Binding>) {
+        self.deferred_control = Some(req);
+        self.assistant.deferred = binding;
+    }
+
+    /// The UI phase of a pass egui keeps: counts it for settling and issues the captures that are
+    /// due, answering those that expired or lost their window meanwhile.
+    pub(crate) fn issue_captures(&mut self, ctx: &egui::Context) {
+        let document = self.document_identity();
+        let now = self.instant();
+        let finished = self.channel.as_mut().map_or_else(Vec::new, |channel| {
+            channel.captures.note_pass();
+            channel.captures.issue(&WindowHost::of(ctx), now, document)
+        });
+        self.finish_captures(finished);
+    }
+
+    /// Answers the requests that waited for injected input once the window host has run it, or
+    /// fails them when it withdrew the input. Called at the end of a pass, after its UI, or between
+    /// passes: called earlier in a pass, it would count the step the pass carries as run, and the
+    /// rest of the pass would no longer read as injected (`WindowHost::injected_pass`).
+    pub(crate) fn poll_input(&mut self, ctx: &egui::Context) {
+        if let Some(channel) = self.channel.as_mut() {
+            channel.poll_input(&WindowHost::of(ctx));
+        }
+    }
+
+    /// Runs a control request or its deferred action within the configured automation roots.
+    pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        let roots = self.automation_roots.clone();
+        let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
+        let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
+        self.ui.answering_control = answering_control;
+        answer
+    }
+
+    /// Hands the reply to `req` to the control channel ([`ControlChannel::settle_at`]). The app holds the reply of a
+    /// confirm that waits for its answer to a dialog's held OK ([`craft::automation::Reply::AfterHeldOk`],
+    /// [`control::HeldConfirm`]), and [`Self::poll_held`] sends it.
+    pub(crate) fn settle_control(
+        &mut self,
+        mut req: craft::automation::ControlRequest,
+        reply: craft::automation::Reply,
+        document: Option<DocumentId>,
+        settle: f64,
+        now: craft::ui::runtime::motion::Instant,
+    ) {
+        let held_set = self.held_set.take();
+        let before = std::mem::take(&mut self.held_before);
+        let Some(channel) = self.channel.as_mut() else { return };
+        if let craft::automation::Reply::AfterHeldOk { dialog, open, .. } = &reply {
+            self.held_confirms.push(control::HeldConfirm::hold(&mut req, (*dialog, *open), held_set, before));
+        }
+        channel.settle_at(req, reply, document, settle, now);
+    }
+
+    /// Answers the `ui.dialog.confirm` replies held on a dialog's OK ([`craft::automation::Reply::AfterHeldOk`]) once
+    /// the app accepted or refused it, or the dialog closed, each as its request's reply shows it
+    /// ([`control::HeldConfirm::forward`]). Called after the dialog pump of a pass, before the next pass's shell
+    /// closes a dialog the app accepted, and after the control requests.
+    pub(crate) fn poll_held(&mut self) {
+        if let Some(dialogs) = self.dialogs()
+            && let Some(channel) = self.channel.as_mut()
+        {
+            dialogs.with(|host| channel.poll_held(host));
+        }
+        if self.held_confirms.is_empty() {
+            return;
+        }
+        // What a reply hides is read once, and only when an answer has come under a read root.
+        let hiding = std::cell::OnceCell::new();
+        let roots = self.automation_roots.clone();
+        let mut held = std::mem::take(&mut self.held_confirms);
+        let app = &*self;
+        file_access::confine(roots.as_ref(), || held.retain(|confirm| confirm.forward(|| hiding.get_or_init(|| control::deferred_hiding(app)))));
+        self.held_confirms = held;
+    }
+
+    /// Answers the `ui.pointer` replies held on the tool's edit ([`control::PointerWait`]). The canvas
+    /// checks on the tool each pass it is drawn; this checks too, for passes without it.
+    fn answer_pointer_waits(&mut self, ctx: &egui::Context) {
         // Those whose events the canvas's check made go first, before this check makes the input
         // held after them.
-        self.send_pointer_replies();
-        if self.pointer_replies.is_empty() {
+        control::answer_pointer_waits(self);
+        if self.pointer_waits.is_empty() {
             return;
         }
         if self.session.tool_editing() {
             let r = self.session.tool_poll(self.view_info(), false);
-            canvas::apply_requests(self, r);
+            crate::canvas::apply_requests(self, r);
         }
-        self.send_pointer_replies();
-        if !self.pointer_replies.is_empty() {
+        control::answer_pointer_waits(self);
+        if !self.pointer_waits.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
-    /// Sends the waiting `ui.pointer` replies whose events have been made.
-    fn send_pointer_replies(&mut self) {
-        for pending in std::mem::take(&mut self.pointer_replies) {
-            let control::PendingPointerReply { from, to, document, reply } = pending;
-            if self.session.input_applied(from, to) {
-                let _ = reply.send(control::pointer_reply_for(self, document));
-            } else {
-                self.pointer_replies.push(control::PendingPointerReply { from, to, document, reply });
-            }
+    /// Replies to finished captures; a capture with a path is written by [`write_automation_file`].
+    fn finish_captures(&mut self, finished: Vec<Finished>) {
+        if finished.is_empty() {
+            return;
+        }
+        let hiding = control::deferred_hiding(self);
+        let roots = self.automation_roots.clone();
+        let write = &mut self.services.write;
+        if let Some(channel) = self.channel.as_mut() {
+            channel.finish_captures(finished, &mut |path, png| write_automation_file(roots.as_ref(), write, &hiding, path, png));
         }
     }
 
     /// The active document's identity: its process-unique uid and revision. A capture records it
     /// at admission and issuance and refuses to answer with a different document or undo state.
-    pub(super) fn document_identity(&self) -> Option<(u64, u64)> {
-        self.session.active().map(|document| (document.uid, document.revision))
+    pub(super) fn document_identity(&self) -> Option<DocumentId> {
+        self.session.active().map(|document| DocumentId::new(document.uid, document.revision))
     }
 }

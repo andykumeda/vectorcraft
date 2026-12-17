@@ -1,13 +1,20 @@
 //! Agent-friendly document summaries and view-models for panels.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
-use vectorcraft_geom::Rect;
+use vectorcraft_doc::{
+    ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
+};
 
 use crate::Session;
 
-pub(crate) fn rect_json(r: Option<vectorcraft_geom::Rect>) -> Value {
+/// The new-art paint state before the running preview, or its current value without a preview.
+pub fn new_art_paint_before_preview(s: &Session) -> &vectorcraft_tools::PaintDefaults {
+    s.active().and_then(|st| st.interaction.as_ref()).map_or(&s.paint, |it| &it.paint)
+}
+
+pub(crate) fn rect_json(r: Option<craft_geom::Rect>) -> Value {
     match r {
         Some(r) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),
         None => Value::Null,
@@ -285,9 +292,10 @@ fn document_base(s: &Session) -> Value {
     json!({
         "uid": st.uid,
         "title": st.title(),
-        // The File Info title (`file.info`), where `title` comes from the file name once the document has one.
-        "fileInfoTitle": d.title,
-        "path": st.path,
+        // The File Info title (`file.info`): the title the file gave itself, else the document's name. `title` is the tab's name.
+        "fileInfoTitle": d.info_title(),
+        // Null for a confined caller when the file is outside its read roots.
+        "path": st.path.as_deref().filter(|p| crate::file_access::check_read(p).is_ok()),
         "dirty": st.is_dirty(),
         "revision": st.revision,
         "units": d.units.label(),
@@ -307,6 +315,8 @@ fn document_base(s: &Session) -> Value {
         "key": st.selection.key.map(|k| k.0),
         // The ruler guide that is the key instead (`select.key {guide}`): an index into `guide.list`.
         "keyGuide": st.selection.key_guide.and_then(|id| crate::cmd::guide_indexes(d, &[id]).first().copied()),
+        // The anchor point that is the key instead (`select.key {id, anchor}`): {id, anchor}.
+        "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "objects": d.node_count(),
@@ -478,16 +488,30 @@ fn name_of<T: PartialEq>(table: &[(T, &'static str)], v: T) -> &'static str {
 /// else the topmost stroke of its own (groups and layers too). None without a stroke.
 pub fn node_stroke(n: &Node) -> Option<StrokeLayer> {
     match &n.kind {
-        NodeKind::Text(t) => {
-            let mut st = t.runs.first().map_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer(), |r| r.style.stroke_layer());
-            // Character strokes are drawn in text space: report the document-space weight.
-            if let Some(k) = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite()) {
-                scale_layer(&mut st, k);
-            }
-            Some(st)
-        }
+        NodeKind::Text(t) => Some(text_strokes(t).next().unwrap_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer())),
         _ => n.appearance.stroke().cloned(),
     }
+}
+
+/// Returns every text run's character stroke with weight and dash lengths in document space.
+pub(crate) fn text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.runs.iter().map(|run| &run.style))
+}
+
+/// The character strokes the whole-text paint proxy compares, with weights in document space.
+pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.proxy_styles())
+}
+
+fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
+    let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
+    styles.map(move |style| {
+        let mut st = style.stroke_layer();
+        if let Some(k) = scale {
+            scale_layer(&mut st, k);
+        }
+        st
+    })
 }
 
 /// Scale a stroke's weight and dash lengths by `s`.

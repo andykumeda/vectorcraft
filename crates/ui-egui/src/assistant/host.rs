@@ -9,7 +9,10 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use crate::{ControlRequest, VectorcraftApp};
+use craft::automation::ControlRequest;
+use craft::ui::runtime::windows::WindowHost;
+
+use crate::VectorcraftApp;
 
 /// Guarded UI-thread control transport supplied to an application-owned tool adapter.
 pub trait AssistantControl: Send {
@@ -37,6 +40,65 @@ pub(super) struct Pending {
     expires: Instant,
 }
 
+/// The document window, panel and turn a request of the assistant was authorized for.
+#[derive(Clone)]
+pub(crate) struct Binding {
+    window: Option<(u64, u32)>,
+    epoch: u64,
+    views_generation: u64,
+    cancel: Cancellation,
+}
+
+impl Binding {
+    /// Whether the request may still run: an error says what changed.
+    pub(crate) fn check(&self, app: &VectorcraftApp) -> Result<(), &'static str> {
+        if self.cancel.is_cancelled() {
+            return Err("assistant request was cancelled before execution");
+        }
+        if self.epoch != app.assistant.epoch {
+            return Err("the assistant panel was closed or reopened; the request was not run");
+        }
+        if self.views_generation != app.canvas.windows.views.generation {
+            return Err("the assistant's document views changed; close and reopen the panel");
+        }
+        if self.window != current_window(app) {
+            return Err("the assistant's document window changed; start a new turn");
+        }
+        Ok(())
+    }
+}
+
+/// The document window in front: its document's uid and its view's number.
+fn current_window(app: &VectorcraftApp) -> Option<(u64, u32)> {
+    crate::doc_windows::current(app).and_then(|(index, view)| app.session.documents().get(index).map(|doc| (doc.uid, view)))
+}
+
+/// The running turn's next request, claimed: a caller that gave up waiting has cancelled it.
+pub(crate) fn next_request(app: &mut VectorcraftApp) -> Option<(ControlRequest, Option<Binding>)> {
+    while let Some((request, binding)) = app.assistant.queue.pop_front() {
+        if request.dispatch.start() {
+            return Some((request, Some(binding)));
+        }
+    }
+    None
+}
+
+/// Takes the assistant's injected input back when its window, panel or turn is gone before a pass took all of it.
+pub(crate) fn withdraw_stale_input(app: &mut VectorcraftApp, host: &WindowHost) {
+    let Some(binding) = app.assistant.input.take() else { return };
+    if host.injected_idle() {
+        return;
+    }
+    match binding.check(app) {
+        Ok(()) => app.assistant.input = Some(binding),
+        Err(why) => {
+            if let Some(channel) = app.channel.as_mut() {
+                channel.cancel_input(host, &format!("{why}; earlier steps may have completed, so inspect before retrying"));
+            }
+        }
+    }
+}
+
 pub(super) struct Guard {
     target: Target,
     window: Option<(u64, u32)>,
@@ -47,8 +109,7 @@ pub(super) struct Guard {
 impl Guard {
     pub(super) fn new(app: &VectorcraftApp, _prompt: String, _files: Vec<String>) -> Result<Self, String> {
         let window = app.assistant.window.ok_or("Open the assistant on the document window before starting a turn")?;
-        let current = crate::doc_windows::current(app).and_then(|(index, view)| app.session.documents().get(index).map(|doc| (doc.uid, view)));
-        if current != window || app.canvas.windows.views.generation != app.assistant.views_generation {
+        if current_window(app) != window || app.canvas.windows.views.generation != app.assistant.views_generation {
             return Err("The assistant's document window changed; close and reopen the panel".into());
         }
         let target = Target {
@@ -82,7 +143,7 @@ impl AssistantControl for AppBackend {
         }
         let expires = Instant::now().checked_add(self.timeout).ok_or("assistant timeout is too large")?;
         let (request, receive) = ControlRequest::new(method, params);
-        let ticket = request.ticket();
+        let claim = request.dispatch.clone();
         self.sender.send(Pending { request, cancel: self.cancel.clone(), expires }).map_err(|_| {
             self.cancel.cancel();
             "the app stopped answering; the operation will not be replayed".to_owned()
@@ -90,7 +151,7 @@ impl AssistantControl for AppBackend {
         self.wake.request_repaint();
         loop {
             if self.cancel.is_cancelled() {
-                ticket.give_up();
+                let _ = claim.give_up();
                 return Err("assistant operation cancelled; inspect completed actions before continuing".into());
             }
             match receive.recv_timeout(Duration::from_millis(25)) {
@@ -103,7 +164,7 @@ impl AssistantControl for AppBackend {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < expires => {}
                 _ => {
-                    ticket.give_up();
+                    let _ = claim.give_up();
                     self.cancel.cancel();
                     return Err("the app response is unavailable; the operation outcome is unknown and will not be replayed".into());
                 }
@@ -112,18 +173,13 @@ impl AssistantControl for AppBackend {
     }
 }
 
-pub(super) fn dispatch(app: &mut VectorcraftApp, _ctx: &egui::Context, guard: &mut Guard, mut pending: Pending) {
+pub(super) fn dispatch(app: &mut VectorcraftApp, _ctx: &egui::Context, guard: &mut Guard, pending: Pending) {
     if pending.cancel.is_cancelled() || Instant::now() >= pending.expires {
-        pending.request.ticket().give_up();
+        let _ = pending.request.dispatch.give_up();
         return;
     }
-    pending.request.assistant_window = Some(guard.window);
-    pending.request.assistant_epoch = Some(guard.epoch);
-    pending.request.assistant_views_generation = Some(guard.views_generation);
-    pending.request.assistant_cancel = Some(pending.cancel.clone());
-    if app.assistant_control_tx.send(pending.request).is_err() {
-        pending.cancel.cancel();
-    }
+    let binding = Binding { window: guard.window, epoch: guard.epoch, views_generation: guard.views_generation, cancel: pending.cancel };
+    app.assistant.queue.push_back((pending.request, binding));
 }
 
 #[cfg(test)]
@@ -147,5 +203,110 @@ mod tests {
         let error = backend.call("engine.execute", json!({"command":"ui.assistant.send","params":{"text":"again"}})).unwrap_err();
         assert!(error.contains("cannot control its own panel"));
         assert!(pending.try_recv().is_err());
+    }
+
+    fn opened() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.enable_shared_assistant();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app
+    }
+
+    /// Queues one request of a turn started now, as the turn's worker sends it.
+    fn queue(app: &mut VectorcraftApp, method: &str, params: Value) -> (mpsc::Receiver<Value>, Cancellation) {
+        let mut guard = Guard::new(app, String::new(), vec![]).unwrap();
+        let (request, reply) = ControlRequest::new(method, params);
+        let cancel = Cancellation::new();
+        let pending = Pending { request, cancel: cancel.clone(), expires: Instant::now() + Duration::from_secs(10) };
+        dispatch(app, &crate::testing::ui_context(), &mut guard, pending);
+        (reply, cancel)
+    }
+
+    fn draw(app: &mut VectorcraftApp) -> (mpsc::Receiver<Value>, Cancellation) {
+        queue(app, "engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}))
+    }
+
+    #[test]
+    fn a_request_runs_only_in_the_window_panel_and_turn_it_was_authorized_for() {
+        type Change = fn(&mut VectorcraftApp, &Cancellation);
+        let cases: [(&str, Change); 4] = [
+            ("views changed", |app, _| {
+                app.run("window.newWindow", json!({})).unwrap();
+            }),
+            ("window changed", |app, _| {
+                app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+            }),
+            ("closed or reopened", |app, _| {
+                crate::assistant::set_open(app, false);
+                crate::assistant::set_open(app, true);
+            }),
+            ("cancelled", |_, cancel| cancel.cancel()),
+        ];
+        let ctx = crate::testing::ui_context();
+        for (why, change) in cases {
+            let mut app = opened();
+            crate::assistant::set_open(&mut app, true);
+            let (reply, cancel) = draw(&mut app);
+            change(&mut app, &cancel);
+            let before = app.session.active().unwrap().revision;
+            app.run_control(&ctx);
+            let result = reply.try_recv().unwrap();
+            assert_eq!(result["ok"], false, "{why}: {result}");
+            assert!(result["error"].as_str().unwrap().contains(why), "{why}: {result}");
+            assert_eq!(app.session.active().unwrap().revision, before, "{why}: nothing was drawn");
+        }
+        let mut app = opened();
+        crate::assistant::set_open(&mut app, true);
+        let (reply, _) = draw(&mut app);
+        app.run_control(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "an unchanged window takes it");
+    }
+
+    /// Turning agents off drops the control server's channel (`agents::sync`); the assistant keeps one of its own.
+    #[test]
+    fn a_request_is_still_answered_after_agents_are_turned_off() {
+        let mut app = opened();
+        crate::assistant::set_open(&mut app, true);
+        app.channel = None;
+        crate::assistant::keep_channel(&mut app);
+        let (reply, _) = draw(&mut app);
+        app.run_control(&crate::testing::ui_context());
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn a_request_its_caller_gave_up_never_runs() {
+        let mut app = opened();
+        crate::assistant::set_open(&mut app, true);
+        let mut guard = Guard::new(&app, String::new(), vec![]).unwrap();
+        let (request, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 10, "height": 10}}));
+        let claim = request.dispatch.clone();
+        let pending = Pending { request, cancel: Cancellation::new(), expires: Instant::now() + Duration::from_secs(10) };
+        dispatch(&mut app, &crate::testing::ui_context(), &mut guard, pending);
+        let _ = claim.give_up();
+        let before = app.session.active().unwrap().revision;
+        app.run_control(&crate::testing::ui_context());
+        assert!(reply.try_recv().is_err());
+        assert_eq!(app.session.active().unwrap().revision, before);
+    }
+
+    /// Injected input answers only once a pass took it, and is withdrawn when the turn's window changes first.
+    #[test]
+    fn injected_input_is_withdrawn_when_its_window_changes_before_a_pass_takes_it() {
+        let ctx = crate::testing::ui_context();
+        let mut app = opened();
+        crate::assistant::set_open(&mut app, true);
+        let (reply, _) = queue(&mut app, "ui.key", json!({"key": "B"}));
+        app.run_control(&ctx);
+        let early = reply.try_recv();
+        assert_eq!(early, Err(mpsc::TryRecvError::Empty), "success waits for delivery");
+        assert!(!WindowHost::of(&ctx).injected_idle());
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run_control(&ctx);
+        assert!(WindowHost::of(&ctx).injected_idle(), "the old window's input must not reach the new one");
+        let result = reply.try_recv().unwrap();
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["error"].as_str().unwrap().contains("cancelled"), "{result}");
     }
 }

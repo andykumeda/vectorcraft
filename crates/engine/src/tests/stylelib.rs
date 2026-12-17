@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{GraphicStyle, Node, NodeId, PatternDef};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use crate::*;
 
@@ -44,6 +44,9 @@ fn builtin_libraries_are_listed_with_original_styles_using_catalogued_effects() 
     assert!(libs.len() >= 8 && libs.iter().all(|l| l["category"] == "builtIn"), "{libs:?}");
     assert!(libs.iter().any(|l| l["id"] == "game-hud" && l["name"] == "Game HUD"), "{libs:?}");
     assert!(libs.iter().any(|l| l["id"] == "status-effects" && l["name"] == "Status Effects"), "{libs:?}");
+    assert!(libs.iter().any(|l| l["id"] == "textures" && l["name"] == "Textures" && l["count"] == 8), "{libs:?}");
+    assert!(libs.iter().any(|l| l["id"] == "neon-glow" && l["name"] == "Neon & Glow" && l["count"] == 6), "{libs:?}");
+    assert!(libs.iter().any(|l| l["id"] == "paper-cutouts" && l["name"] == "Paper Cutouts" && l["count"] == 6), "{libs:?}");
     for l in libs {
         let id = l["id"].as_str().unwrap();
         let g = run(&mut s, "graphicStyle.library", json!({"library": id}));
@@ -64,6 +67,13 @@ fn builtin_libraries_are_listed_with_original_styles_using_catalogued_effects() 
     let status = run(&mut s, "graphicStyle.library", json!({"library": "status-effects"}));
     let status_names: Vec<&str> = status["styles"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
     assert_eq!(status_names, ["Poison Tint", "Freeze Edge", "Burn Aura", "Stun Pulse", "Stealth Fade", "Shield Buff"]);
+    let textures = run(&mut s, "graphicStyle.library", json!({"library": "textures"}));
+    let texture_names: Vec<&str> = textures["styles"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    let expected = ["Fine Grain", "Canvas Weave", "Burlap Sack", "Cracked Glaze", "Mosaic Floor", "Quilted Squares", "Leaded Glass", "Damp Paper"];
+    assert_eq!(texture_names, expected);
+    let neon = run(&mut s, "graphicStyle.library", json!({"library": "neon-glow"}));
+    let neon_names: Vec<&str> = neon["styles"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(neon_names, ["Cyan Neon", "Magenta Laser", "Amber Tube", "Electric Lime", "Pulse Violet", "Cobalt Phosphor"]);
     let id = rect(&mut s, 10.0, 20.0, 40.0, 30.0);
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "game-hud", "name": "Mana Glow", "apply": true, "ids": [id.0]}));
     assert_eq!((names(&r["added"]), r["applied"].as_str()), (vec!["Mana Glow"], Some("Mana Glow")));
@@ -80,6 +90,105 @@ fn builtin_libraries_are_listed_with_original_styles_using_catalogued_effects() 
     // By name in any case.
     assert_eq!(run(&mut s, "graphicStyle.library", json!({"library": "shadows and glows"}))["id"], "shadows-glows");
     assert!(s.execute("graphicStyle.library", &json!({"library": "nope"})).is_err());
+}
+
+#[test]
+fn paper_cutout_style_applies_to_an_object_and_undoes_together() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0, 20.0, 40.0, 30.0);
+    let before = doc(&s).node(id).unwrap().appearance.clone();
+    let undo_before = undo_len(&s);
+    let result =
+        run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "paper-cutouts", "name": "Coral Layers", "apply": true, "ids": [id.0]}));
+    assert_eq!((names(&result["added"]), result["applied"].as_str()), (vec!["Coral Layers"], Some("Coral Layers")));
+    assert_eq!(undo_len(&s), undo_before + 1);
+    let applied = &doc(&s).node(id).unwrap().appearance;
+    assert_eq!(applied.items.len(), 3);
+    assert_eq!(applied.effects[0].id, "stylize.dropShadow");
+    assert_eq!(applied.effects[0].params["blur"], 0.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(doc(&s).node(id).unwrap().appearance, before);
+}
+
+#[test]
+fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
+    let mut s = session();
+    let list = run(&mut s, "graphicStyle.libraries", json!({}));
+    let libs = list["libraries"].as_array().unwrap();
+    let at = libs.iter().position(|l| l["id"] == "painted-sketched").expect("listed");
+    assert_eq!((libs[at]["name"].as_str(), libs[at]["count"].as_u64()), (Some("Painted and Sketched"), Some(7)));
+    assert_eq!(libs[at - 1]["id"], "textures");
+    let g = run(&mut s, "graphicStyle.library", json!({"library": "Painted and Sketched"}));
+    let listed: Vec<(&str, &str, Vec<&str>)> =
+        g["styles"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["fill"].as_str().unwrap(), names(&x["effects"]))).collect();
+    let want = [
+        ("Washed Blue", "#8ab9c9", "artistic.watercolor"),
+        ("Bristle Ochre", "#c4975a", "artistic.dryBrush"),
+        ("Pastel Heather", "#a78ca5", "artistic.roughPastels"),
+        ("Charcoal Shade", "#666666", "sketch.charcoal"),
+        ("Ink Contour", "#d9e2df", "brushStrokes.inkOutlines"),
+        ("Wet Ink", "#637b85", "brushStrokes.sumiE"),
+        ("Fine Pen", "#d8d4c6", "sketch.graphicPen"),
+    ];
+    assert_eq!(listed, want.iter().map(|&(n, f, e)| (n, f, vec![e])).collect::<Vec<_>>());
+    // Every setting of each effect is given, with the catalog's key and kind of value.
+    let (_, lib) = cmd::stylelib::library(&s, "painted-sketched").unwrap();
+    for st in &lib.styles {
+        let e = &st.appearance.effects[0];
+        let defaults = vectorcraft_render::effects::effect_info(&e.id).unwrap().defaults;
+        let (set, all) = (e.params.as_object().unwrap(), defaults.as_object().unwrap());
+        let keys = |m: &serde_json::Map<String, Value>| m.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(set), keys(all), "{}", st.name);
+        for (k, v) in set {
+            let kind = |v: &Value| (v.is_number(), v.is_string(), v.is_boolean());
+            assert_eq!(kind(v), kind(&all[k]), "{} / {k}", st.name);
+        }
+    }
+    let strokes: Vec<(&str, f64)> =
+        lib.styles.iter().filter(|g| g.appearance.stroke_paint() != Paint::None).map(|g| (g.name.as_str(), g.appearance.stroke_width())).collect();
+    assert_eq!(strokes, [("Bristle Ochre", 1.0), ("Ink Contour", 1.0)]);
+
+    // Each one adds and applies to a rectangle in one undo step.
+    let mut ids = vec![];
+    for (i, (name, fill, effect)) in want.iter().enumerate() {
+        let id = rect(&mut s, 10.0 + 25.0 * i as f64, 20.0, 20.0, 30.0);
+        let before = undo_len(&s);
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": name, "apply": true, "ids": [id.0]}));
+        assert_eq!((names(&r["added"]), r["applied"].as_str()), (vec![*name], Some(*name)));
+        assert_eq!(undo_len(&s), before + 1, "{name}");
+        let node = doc(&s).node(id).unwrap();
+        assert_eq!(node.appearance.fill_paint(), Paint::solid(vectorcraft_color::Color::from_hex(fill).unwrap()), "{name}");
+        assert_eq!(node.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [*effect]);
+        assert_eq!(node.appearance.effects[0].params, lib.style(name).unwrap().appearance.effects[0].params, "{name}");
+        ids.push((id, *name));
+    }
+    // Adding one again reuses it: no new style, no undo step.
+    let before = (undo_len(&s), doc(&s).graphic_styles.len());
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Wet Ink"}));
+    assert_eq!((names(&r["added"]), names(&r["existing"])), (vec![], vec!["Wet Ink"]));
+    assert_eq!((undo_len(&s), doc(&s).graphic_styles.len()), before);
+    // An unknown style or library changes nothing.
+    assert!(s.execute("graphicStyle.addFromLibrary", &json!({"library": "painted-sketched", "names": ["Wet Ink", "Nope"]})).is_err());
+    assert!(s.execute("graphicStyle.addFromLibrary", &json!({"library": "painted-and-sketched", "name": "Wet Ink"})).is_err());
+    assert_eq!((undo_len(&s), doc(&s).graphic_styles.len()), before);
+
+    // Saved and opened again, the styles keep their effects and the rectangles stay linked to them.
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    run(&mut s, "document.open", json!({"name": "painted.vectorcraft", "dataBase64": b64}));
+    for (id, name) in &ids {
+        let d = doc(&s);
+        let style = d.graphic_style(name).unwrap();
+        assert!(style.same_look(lib.style(name).unwrap()), "{name}");
+        let node = d.node(*id).unwrap();
+        assert_eq!((node.extras().graphic_style, &node.appearance.effects), (Some(style.id), &style.appearance.effects), "{name}");
+    }
+
+    // With nothing selected, `apply` only adds; empty `names` adds the whole library in order.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Fine Pen", "apply": true}));
+    assert!(r.get("applied").is_none() && doc(&s).graphic_style("Fine Pen").is_some());
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "names": []}));
+    assert_eq!((names(&r["added"]), names(&r["existing"])), (want[..6].iter().map(|w| w.0).collect::<Vec<_>>(), vec!["Fine Pen"]));
 }
 
 #[test]
@@ -139,32 +248,76 @@ fn add_with_apply_styles_the_selection_in_the_same_undo_step() {
 }
 
 #[test]
-fn add_with_null_ids_and_no_selection_only_adds_style() {
-    let mut omitted = session();
-    let mut null_ids = session();
-    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true});
-    let expected = run(&mut omitted, "graphicStyle.addFromLibrary", params.clone());
-    let mut with_null = params;
-    with_null["ids"] = Value::Null;
-    let actual = run(&mut null_ids, "graphicStyle.addFromLibrary", with_null);
-    assert_eq!(actual, expected);
-    assert_eq!(names(&actual["added"]), ["Halo"]);
-    assert!(actual.get("applied").is_none());
-    assert!(doc(&null_ids).graphic_style("Halo").is_some());
-    assert_eq!(undo_len(&null_ids), undo_len(&omitted));
+fn add_with_null_ids_is_refused_and_adds_nothing() {
+    let mut s = session();
+    let before = undo_len(&s);
+    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null});
+    assert!(s.execute("graphicStyle.addFromLibrary", &params).is_err());
+    assert!(doc(&s).graphic_style("Halo").is_none());
+    assert_eq!(undo_len(&s), before);
+    let added = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!(names(&added["added"]), ["Halo"]);
+    assert!(added.get("applied").is_none());
 }
 
 #[test]
-fn add_with_null_ids_applies_to_selection() {
+fn add_with_ids_left_out_applies_to_selection() {
     let mut s = session();
     let id = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
     let before = undo_len(&s);
-    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null}));
+    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
     assert_eq!(result["applied"], "Halo");
     assert_eq!(undo_len(&s), before + 1);
     let (style, linked) = s.selection_graphic_style().unwrap();
     assert_eq!((style.name.as_str(), linked), ("Halo", true));
     assert_eq!(doc(&s).node(id).unwrap().extras().graphic_style, Some(style.id));
+}
+
+#[test]
+fn textures_styles_apply_their_texture_effects_and_keep_their_params_through_save_and_open() {
+    let mut s = session();
+    let (_, lib) = cmd::stylelib::library(&s, "textures").unwrap();
+    let mut ids = vec![];
+    for (i, g) in lib.styles.iter().enumerate() {
+        let id = rect(&mut s, (i % 4) as f64 * 50.0, (i / 4) as f64 * 50.0, 40.0, 40.0);
+        let before = undo_len(&s);
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "textures", "name": g.name, "apply": true, "ids": [id.0]}));
+        assert_eq!((names(&r["added"]), r["applied"].as_str()), (vec![g.name.as_str()], Some(g.name.as_str())));
+        assert_eq!(undo_len(&s), before + 1, "{}: added and applied as one step", g.name);
+        ids.push(id);
+    }
+    let effects = |s: &Session| -> Vec<Vec<(String, Value)>> {
+        ids.iter().map(|id| doc(s).node(*id).unwrap().appearance.effects.iter().map(|e| (e.id.clone(), e.params.clone())).collect()).collect()
+    };
+    let applied = effects(&s);
+    let effect_ids: Vec<Vec<&str>> = applied.iter().map(|fx| fx.iter().map(|(id, _)| id.as_str()).collect()).collect();
+    assert_eq!(
+        effect_ids,
+        [
+            ["texture.grain"],
+            ["texture.texturizer"],
+            ["texture.texturizer"],
+            ["texture.craquelure"],
+            ["texture.mosaicTiles"],
+            ["texture.patchwork"],
+            ["texture.stainedGlass"],
+            ["sketch.waterPaper"],
+        ]
+    );
+    assert_eq!(applied[1][0].1["texture"], "canvas");
+    assert_eq!(applied[3][0].1["crackSpacing"], 12.0);
+    for (fx, g) in applied.iter().zip(&lib.styles) {
+        let want: Vec<(String, Value)> = g.appearance.effects.iter().map(|e| (e.id.clone(), e.params.clone())).collect();
+        assert_eq!(fx, &want, "{} applies the library's params", g.name);
+    }
+    let b64 = run(&mut s, "document.serialize", json!({"format": "vectorcraft"}))["dataBase64"].as_str().unwrap().to_string();
+    run(&mut s, "document.open", json!({"name": "textures.vectorcraft", "dataBase64": b64}));
+    assert_eq!(effects(&s), applied, "the params survive a save and open");
+    for g in &lib.styles {
+        let saved = doc(&s).graphic_style(&g.name).unwrap();
+        assert!(saved.same_look(g), "{} keeps its look", g.name);
+        assert!(ids.iter().any(|id| doc(&s).node(*id).unwrap().extras().graphic_style == Some(saved.id)), "{} stays linked", g.name);
+    }
 }
 
 /// A document with pattern `name` (a dot) and its swatch.
@@ -229,6 +382,76 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
 }
 
 #[test]
+fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let tile = doc(&source).pattern("Dots").unwrap().art[0].clone();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let existing = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+    assert_eq!(existing, tile.id, "the source tile's ID must already belong to a canvas object");
+    add_pattern(&mut target, "Dots", 8.0);
+    let existing_tile = doc(&target).pattern("Dots").unwrap().art[0].id;
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let library = loaded["library"].clone();
+    let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [existing.0]}));
+    assert_eq!(first["applied"], "Dotted");
+    let imported = &doc(&target).pattern("Dots 2").unwrap().art[0];
+    assert_ne!(imported.id, existing, "the imported tile must receive a different ID from the canvas object");
+    assert_ne!(imported.id, existing_tile);
+    assert_eq!(imported.kind, tile.kind);
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+
+    let undo_after_add = undo_len(&target);
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(repeat["existing"], json!(["Dotted"]));
+    assert_eq!(repeat["added"], json!([]));
+    assert_eq!(undo_len(&target), undo_after_add);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+    assert!(doc(&target).pattern("Dots 2").is_none());
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+    assert!(doc(&target).node(existing).is_some());
+}
+
+#[test]
+fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let source_tile = doc(&source).pattern("Dots").unwrap().art[0].id;
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let shape = rect(&mut target, 0.0, 0.0, 40.0, 40.0);
+    add_pattern(&mut target, "Equivalent", 4.0);
+    add_pattern(&mut target, "Dots", 4.0);
+    let alternate = doc(&target).pattern("Equivalent").unwrap().art[0].id;
+    let named = doc(&target).pattern("Dots").unwrap().art[0].id;
+    assert_ne!(source_tile, alternate);
+    assert_ne!(source_tile, named);
+    assert_ne!(alternate, named);
+    run(&mut target, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut target, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let undo_before = undo_len(&target);
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+
+    assert_eq!(added["existing"], json!(["Dotted"]), "the existing style names the second equivalent tile");
+    assert_eq!(added["added"], json!([]));
+    assert_eq!(doc(&target).graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots"));
+    assert_eq!(undo_len(&target), undo_before);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+}
+
+#[test]
 fn user_libraries_and_other_documents_styles() {
     let dir = std::env::temp_dir().join(format!("vc-stylelib-user-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -284,5 +507,55 @@ fn every_builtin_style_paints_visibly_on_a_rectangle() {
             let painted = (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y) != bare).count();
             assert!(painted > 40, "{} / {} paints {painted} pixels", b.id, g.name);
         }
+    }
+}
+
+#[test]
+fn neon_and_glow_library_adds_and_applies_multi_stroke_styles() {
+    let mut s = session();
+    let list = run(&mut s, "graphicStyle.libraries", json!({}));
+    let libs = list["libraries"].as_array().unwrap();
+    let at = libs.iter().position(|l| l["id"] == "neon-glow").expect("neon-glow listed");
+    assert_eq!(libs[at]["name"], "Neon & Glow");
+    assert_eq!(libs[at]["count"], 6);
+
+    let (_, lib) = cmd::stylelib::library(&s, "neon-glow").unwrap();
+    assert_eq!(lib.len(), 6);
+
+    let want = [
+        ("Cyan Neon", 2, "stylize.dropShadow"),
+        ("Magenta Laser", 2, "stylize.outerGlow"),
+        ("Amber Tube", 2, "stylize.outerGlow"),
+        ("Electric Lime", 2, "stylize.outerGlow"),
+        ("Pulse Violet", 2, "stylize.innerGlow"),
+        ("Cobalt Phosphor", 2, "blur.gaussian"),
+    ];
+
+    for (i, (name, stroke_count, first_effect)) in want.iter().enumerate() {
+        let id = rect(&mut s, 10.0 + 30.0 * i as f64, 15.0, 25.0, 25.0);
+        let before_undo = undo_len(&s);
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "neon-glow", "name": name, "apply": true, "ids": [id.0]}));
+        assert_eq!((names(&r["added"]), r["applied"].as_str()), (vec![*name], Some(*name)));
+        assert_eq!(undo_len(&s), before_undo + 1, "{name}");
+
+        let node = doc(&s).node(id).unwrap();
+        let strokes = node.appearance.items.iter().filter(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(_))).count();
+        assert_eq!(strokes, *stroke_count, "{name}");
+        assert_eq!(node.appearance.effects[0].id, *first_effect, "{name}");
+    }
+
+    // Adding existing style dedupes and creates no new undo step.
+    let before = (undo_len(&s), doc(&s).graphic_styles.len());
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "neon-glow", "name": "Cyan Neon"}));
+    assert_eq!((names(&r["added"]), names(&r["existing"])), (vec![], vec!["Cyan Neon"]));
+    assert_eq!((undo_len(&s), doc(&s).graphic_styles.len()), before);
+
+    // Round-trip through serialize / open
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    run(&mut s, "document.open", json!({"name": "neon.vectorcraft", "dataBase64": b64}));
+    for (name, _, _) in want {
+        let d = doc(&s);
+        let st = d.graphic_style(name).unwrap();
+        assert!(st.same_look(lib.style(name).unwrap()), "{name}");
     }
 }

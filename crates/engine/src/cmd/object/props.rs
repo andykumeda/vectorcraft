@@ -27,26 +27,8 @@ fn data_param(m: &serde_json::Map<String, Value>) -> Result<Vec<(String, Option<
 }
 
 pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
-    check_switches(p, &["visible", "locked", "isolate", "knockoutShape"], "object.setProps")?;
-    check_numbers(p, &["opacity"], "object.setProps")?;
+    let Props { opacity, blend, data, knockout } = read_props(p)?;
     let ids = targets(s, p)?;
-    let opacity = p.get("opacity").and_then(Value::as_f64).map(percent);
-    let blend = match str_param(p, "blend") {
-        Some(b) => Some(BlendMode::parse(b).ok_or_else(|| bad("object.setProps", format!("unknown blend mode `{b}`")))?),
-        None => None,
-    };
-    let data = match p.get("data") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) => Some(data_param(m)?),
-        Some(v) => return Err(bad("object.setProps", format!("data must be an object of key: value, not {v}"))),
-    };
-    let knockout = match p.get("knockout") {
-        Some(v) => Some(
-            Knockout::from_value(v)
-                .ok_or_else(|| bad("object.setProps", format!("knockout must be \"on\", \"off\", \"neutral\" or a bool, not {v}")))?,
-        ),
-        None => None,
-    };
     let hides = p.get("visible").and_then(Value::as_bool) == Some(false) || p.get("locked").and_then(Value::as_bool) == Some(true);
     // When every object already has every value given, the document and its undo history stay as
     // they are.
@@ -65,10 +47,20 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
             })
     };
     let d = &s.doc()?.doc;
-    // A graph keeps the object opacity and blend mode set on a mark of a series for the whole series, so a value a mark
-    // already has still replaces the one another mark left on the graph.
+    if let Some(v) = str_param(p, "name") {
+        crate::cmd::buildcmds::check_part_name(d, &ids, v)?;
+    }
+    // A graph keeps the object opacity and blend mode set on a mark of a series for the whole series, and set on a label
+    // for its kind of label, so a value a mark or label already has still replaces the one another left on the graph.
     let transparency = opacity.is_some() || blend.is_some();
-    let stores = || transparency && crate::cmd::graph::series_object_opacity_differs(d, &ids);
+    // A series group's isolation, knockout and knockout shape are kept for the group alone.
+    let group_only = !transparency && ["isolate", "knockout", "knockoutShape"].iter().any(|k| p.get(*k).is_some());
+    let kept = if group_only { crate::cmd::graph::series_groups_among(d, &ids) } else { ids.clone() };
+    let stores = || {
+        (transparency || group_only)
+            && (crate::cmd::graph::series_object_opacity_differs(d, &kept)
+                || transparency && crate::cmd::graph::label_object_opacity_differs(d, &ids))
+    };
     if ids.iter().all(|id| d.node(*id).is_some_and(has_values)) && !stores() {
         // Hidden or locked objects can't stay selected.
         if hides {
@@ -122,8 +114,11 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
                 });
             }
         }
+        if transparency || group_only {
+            crate::cmd::graph::capture_series_object_opacity(d, &kept);
+        }
         if transparency {
-            crate::cmd::graph::capture_series_object_opacity(d, &ids);
+            crate::cmd::graph::capture_label_object_opacity(d, &ids);
         }
         // Hidden or locked objects can't stay selected.
         if hides {
@@ -132,4 +127,45 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+struct Props {
+    opacity: Option<f32>,
+    blend: Option<BlendMode>,
+    data: Option<Vec<(String, Option<String>)>>,
+    knockout: Option<Knockout>,
+}
+
+fn read_props(p: &Value) -> Result<Props> {
+    crate::cmd::text_param(p, "name", "object.setProps")?;
+    check_switches(p, &["visible", "locked", "isolate", "knockoutShape"], "object.setProps")?;
+    check_numbers(p, &["opacity"], "object.setProps")?;
+    let opacity = p.get("opacity").and_then(Value::as_f64).map(percent);
+    let blend = match crate::cmd::text_param(p, "blend", "object.setProps")? {
+        Some(b) => Some(BlendMode::parse(b).ok_or_else(|| bad("object.setProps", format!("unknown blend mode `{b}`")))?),
+        None => None,
+    };
+    let data = match crate::cmd::given(p, "data") {
+        None => None,
+        Some(Value::Object(m)) => Some(data_param(m)?),
+        Some(v) => return Err(bad("object.setProps", format!("data must be an object of key: value, not {v}"))),
+    };
+    let knockout = match crate::cmd::given(p, "knockout") {
+        Some(v) => Some(
+            Knockout::from_value(v)
+                .ok_or_else(|| bad("object.setProps", format!("knockout must be \"on\", \"off\", \"neutral\" or a bool, not {v}")))?,
+        ),
+        None => None,
+    };
+    Ok(Props { opacity, blend, data, knockout })
+}
+
+/// Validate the later object edit before a transparency edit changes mesh points or a row.
+pub(crate) fn check_props(s: &Session, p: &Value) -> Result<()> {
+    read_props(p)?;
+    let ids = targets(s, p)?;
+    if let Some(name) = str_param(p, "name") {
+        crate::cmd::buildcmds::check_part_name(&s.doc()?.doc, &ids, name)?;
+    }
+    Ok(())
 }

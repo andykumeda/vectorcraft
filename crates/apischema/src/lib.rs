@@ -18,6 +18,7 @@
 //!
 //! The crate knows no command and depends on no other VectorCraft crate.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fmt;
 
@@ -224,8 +225,10 @@ impl ParamSchema {
     }
 
     /// `params` checked against the schema: the first problem as an error naming the parameter,
-    /// or, when it has none, `params` with the defaults of its omitted values filled in (`None`
-    /// when no default was filled in, so `params` is used as it is). Null params read as `{}`.
+    /// or, when it has none, `params` with the defaults of its omitted values filled in and the
+    /// null values of parameters that read null as omitted ([`Param::null_omitted`]) left out
+    /// (`None` when nothing was filled in or left out, so `params` is used as it is). Null params
+    /// read as `{}`.
     pub fn validate(&self, params: &Value) -> Result<Option<Value>, ParamError> {
         self.validate_as(params, false)
     }
@@ -250,7 +253,8 @@ impl ParamSchema {
     /// What is wrong with the schema itself, or `None`: a parameter name that is empty, repeated
     /// or holds `.`, `[` or `]`; a required parameter with a default; a default that isn't JSON or
     /// doesn't pass its parameter's type; an enum with no names or a repeated name; a range with
-    /// an end that isn't finite or that no value can be in; nesting past [`MAX_DEPTH`].
+    /// an end that isn't finite or that no value can be in; nesting past [`MAX_DEPTH`], or a
+    /// [`Type::Ids`] or [`Type::Point`], whose values are all lists, at the nesting limit.
     pub fn definition_problem(&self) -> Option<String> {
         object_problem("", self.params, 0)
     }
@@ -319,7 +323,9 @@ pub enum Problem {
     Missing,
     /// The value is not of the parameter's type: `expected` says what it must be.
     WrongType { expected: String, got: String },
-    /// The schema nests deeper than [`MAX_DEPTH`] here ([`ParamSchema::definition_problem`]).
+    /// The value nests deeper than [`MAX_DEPTH`] here: a list given for a [`Type::Color`] at the
+    /// nesting limit, or any value under a schema that nests too deeply itself
+    /// ([`ParamSchema::definition_problem`]).
     TooDeep,
 }
 
@@ -523,15 +529,17 @@ fn check_object(
     if let Some((key, _)) = given.iter().find(|(k, v)| refused(k, v)) {
         return Err(ParamError { path: At::Key(at, key).text(), problem: Problem::Unknown { keys: params.iter().map(|p| p.name).collect() } });
     }
-    // The changes are applied once every value has passed, so no refused value is ever copied.
-    let mut changes: Vec<(&'static str, Value)> = Vec::new();
+    // The changes are applied once every value has passed, so no refused value is ever copied. A
+    // change of `None` removes the key: a null read as omitted is left out, so the command reads
+    // it as omitted too.
+    let mut changes: Vec<(&'static str, Option<Value>)> = Vec::new();
     for p in params {
         let here = At::Key(at, p.name);
         match given.get(p.name) {
-            Some(Value::Null) if p.null_omitted => {}
+            Some(Value::Null) if p.null_omitted => changes.push((p.name, None)),
             Some(v) => {
                 if let Some(changed) = check_value(&here, depth, &p.ty, v, p.lenient, saved)? {
-                    changes.push((p.name, changed));
+                    changes.push((p.name, Some(changed)));
                 }
                 continue;
             }
@@ -542,7 +550,7 @@ fn check_object(
         if let Omitted::Value(json) = p.omitted
             && let Ok(v) = serde_json::from_str::<Value>(json)
         {
-            changes.push((p.name, v));
+            changes.push((p.name, Some(v)));
         }
     }
     if changes.is_empty() {
@@ -550,7 +558,10 @@ fn check_object(
     }
     let mut filled = given.clone();
     for (name, v) in changes {
-        filled.insert(name.to_string(), v);
+        match v {
+            Some(v) => _ = filled.insert(name.to_string(), v),
+            None => _ = filled.remove(name),
+        }
     }
     Ok(Some(filled))
 }
@@ -779,6 +790,8 @@ fn type_problem(at: &str, ty: &Type, depth: usize) -> Option<String> {
         Type::Object(params) => object_problem(at, params, depth + 1),
         Type::Array(_) if depth >= MAX_DEPTH => Some(format!("`{at}` nests deeper than {MAX_DEPTH} levels")),
         Type::Array(item) => type_problem(&format!("{at}[]"), item, depth + 1),
+        // Every value of these is a list, and a list at the nesting limit is refused.
+        Type::Ids | Type::Point if depth >= MAX_DEPTH => Some(format!("`{at}` nests deeper than {MAX_DEPTH} levels")),
         _ => None,
     }
 }

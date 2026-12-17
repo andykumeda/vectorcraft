@@ -1,5 +1,5 @@
 //! Picking and dragging mesh points and their handles on the canvas, shared by the Mesh tool and
-//! Direct Selection: gradient meshes and mesh envelopes alike. A click on a point picks it alone
+//! Direct Selection: gradient meshes, mesh envelopes and warp envelopes alike. A click on a point picks it alone
 //! and focuses it: its handles show and can be dragged too. Shift-clicks add points to the picked
 //! ones or take them away, and Direct Selection's marquee and its clicks on a gradient mesh's line
 //! or patch pick points too ([`part_points`]). The picked points show filled; a drag of one of
@@ -9,26 +9,45 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::live::{GradientMesh, envelope_grid};
+use vectorcraft_doc::live::{GradientMesh, envelope_grid, warp_grid};
 use vectorcraft_doc::{EnvelopeKind, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
 
-/// The editable grid of `n`: a gradient mesh, or a mesh envelope's grid (not while its contents
-/// are being edited).
+/// The editable grid of `n`: a gradient mesh, a mesh envelope's grid or a warp envelope's
+/// ([`warp_grid`], which its first edit makes a mesh envelope of); not while an envelope's contents
+/// are being edited.
 pub fn grid_of(n: &Node) -> Option<Cow<'_, GradientMesh>> {
     match &n.kind {
         NodeKind::Mesh(m) => Some(Cow::Borrowed(m)),
         NodeKind::Envelope { kind, editing: false, .. } => match &**kind {
             EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles).map(Cow::Owned),
-            _ => None,
+            EnvelopeKind::Warp { .. } => warp_grid(n).map(Cow::Owned),
+            EnvelopeKind::TopObject { .. } => None,
         },
         _ => None,
+    }
+}
+
+/// The `{id, index}` entries of a `meshPoints` option ([`MeshEdit::options`]); malformed entries
+/// are left out.
+pub fn points_of(value: &Value) -> Vec<(NodeId, usize)> {
+    let Some(v) = value.as_array() else { return vec![] };
+    v.iter().filter_map(|p| Some((NodeId(p.get("id")?.as_u64()?), usize::try_from(p.get("index")?.as_u64()?).ok()?))).collect()
+}
+
+/// Can `n` have an editable grid ([`grid_of`])? Its kind alone answers, without building the grid.
+pub fn may_have_grid(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Mesh(_) => true,
+        NodeKind::Envelope { kind, editing: false, .. } => matches!(**kind, EnvelopeKind::Mesh { .. } | EnvelopeKind::Warp { .. }),
+        _ => false,
     }
 }
 
@@ -55,6 +74,16 @@ pub fn part_points(m: &GradientMesh, p: Point, point_tol: f64, line_tol: f64) ->
     Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
 }
 
+/// The points of gradient mesh `m` that a color dropped at `p`, or an Eyedropper click there,
+/// recolors: the point within `point_tol`, else the four points around the patch under `p`.
+pub fn color_points(m: &GradientMesh, p: Point, point_tol: f64) -> Option<Vec<usize>> {
+    if let Some(i) = m.point_near(p, point_tol) {
+        return Some(vec![i]);
+    }
+    let (r, c, ..) = m.locate(p)?;
+    Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
+}
+
 /// What a press on a mesh grabs: the mesh, the point and (on the focused point) a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshGrab {
@@ -65,6 +94,9 @@ pub struct MeshGrab {
 
 /// Mesh points, each mesh with its points.
 type MeshPoints = Vec<(NodeId, Vec<usize>)>;
+
+/// A snapshot of the tool's picked mesh points, ordered by mesh and point index.
+pub type MeshPointSelection = Arc<BTreeSet<(NodeId, usize)>>;
 
 /// An in-progress mesh point or handle drag.
 struct ActiveDrag {
@@ -98,7 +130,7 @@ pub struct MeshEdit {
     /// The point last clicked: its handles show and can be dragged.
     focus: Option<(NodeId, usize)>,
     /// The picked points (the focused one among them).
-    picked: BTreeSet<(NodeId, usize)>,
+    picked: MeshPointSelection,
     drag: Option<ActiveDrag>,
     /// Pressed without Shift on points already picked among others: a click (no drag) picks
     /// these alone, as a drag moves every picked point.
@@ -129,7 +161,7 @@ impl MeshEdit {
     fn live(&self, cx: &ToolContext, shown: &dyn Fn(NodeId) -> bool) -> MeshPoints {
         let editable = cx.doc.editable();
         let mut out: Vec<(NodeId, usize, Vec<usize>)> = vec![];
-        for &(id, i) in &self.picked {
+        for &(id, i) in self.picked.iter() {
             if out.last().is_none_or(|(last, ..)| *last != id) {
                 let len = if shown(id) && editable(id) { cx.doc.node(id).and_then(grid_of).map_or(0, |g| g.points.len()) } else { 0 };
                 out.push((id, len, vec![]));
@@ -161,16 +193,18 @@ impl MeshEdit {
         let all = keys.iter().all(|k| self.picked.contains(k));
         self.click = None;
         if shift && all {
+            let picked = Arc::make_mut(&mut self.picked);
             for k in &keys {
-                self.picked.remove(k);
+                picked.remove(k);
             }
             self.focus = self.focus.filter(|f| !keys.contains(f));
             return vec![];
         }
         if !shift && !all {
-            self.picked.clear();
+            self.picked = Arc::new(keys.iter().copied().collect());
+        } else if !all {
+            Arc::make_mut(&mut self.picked).extend(keys.iter().copied());
         }
-        self.picked.extend(keys.iter().copied());
         self.focus = keys.first().copied().filter(|_| keys.len() == 1);
         let many = self.live(cx, &|m| m == id || ids.contains(&m));
         let count: usize = many.iter().map(|(_, v)| v.len()).sum();
@@ -218,7 +252,7 @@ impl MeshEdit {
         if let Some((id, points)) = self.click.take()
             && d.at.is_none_or(|a| a.distance(d.start) < cx.tol(3.0))
         {
-            self.picked = points.into_iter().map(|i| (id, i)).collect();
+            self.picked = Arc::new(points.into_iter().map(|i| (id, i)).collect());
         }
         Some(vec![Action::Commit])
     }
@@ -236,7 +270,9 @@ impl MeshEdit {
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
         (self.focus, self.click) = (None, None);
-        self.picked.clear();
+        if !self.picked.is_empty() {
+            self.picked = Arc::default();
+        }
     }
 
     /// A marquee's picks: the points `inside` it are picked (with `toggle`, those picked are
@@ -244,11 +280,13 @@ impl MeshEdit {
     /// its points are picked now.
     pub fn marquee(&mut self, inside: &[(NodeId, usize)], toggle: bool) -> Vec<(NodeId, bool)> {
         if !toggle {
-            self.picked.clear();
-        }
-        for k in inside {
-            if !(toggle && self.picked.remove(k)) {
-                self.picked.insert(*k);
+            self.picked = Arc::new(inside.iter().copied().collect());
+        } else if !inside.is_empty() {
+            let picked = Arc::make_mut(&mut self.picked);
+            for k in inside {
+                if !picked.remove(k) {
+                    picked.insert(*k);
+                }
             }
         }
         self.focus = self.picked.first().copied().filter(|_| self.picked.len() == 1);
@@ -264,18 +302,31 @@ impl MeshEdit {
         if !add && !sub {
             return self.marquee(inside, false);
         }
-        for k in inside {
+        if !inside.is_empty() {
+            let picked = Arc::make_mut(&mut self.picked);
             if sub {
-                self.picked.remove(k);
+                for k in inside {
+                    picked.remove(k);
+                }
             } else {
-                self.picked.insert(*k);
+                picked.extend(inside.iter().copied());
             }
         }
         self.click = None;
         self.focus = self.focus.filter(|f| self.picked.contains(f));
         let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
         meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some())).collect()
+        meshes.into_iter().map(|id| (id, self.picks(id))).collect()
+    }
+
+    /// Are any points of mesh `id` picked?
+    pub fn picks(&self, id: NodeId) -> bool {
+        self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some()
+    }
+
+    /// Borrow the current point selection so readers can keep a snapshot without copying points.
+    pub(crate) fn selection(&self) -> &MeshPointSelection {
+        &self.picked
     }
 
     /// An arrow key's nudge of the picked points of the meshes `shown` accepts
@@ -294,6 +345,16 @@ impl MeshEdit {
     /// gradient mesh.
     pub fn options(&self) -> Value {
         json!({"meshPoints": self.picked.iter().map(|(id, index)| json!({"id": id.0, "index": index})).collect::<Vec<_>>()})
+    }
+
+    /// Pick the points a `meshPoints` option lists (see [`points_of`]), with none focused: the
+    /// points the tool chosen before (another mesh-point tool or the Eyedropper) held.
+    pub fn set_options(&mut self, value: &Value) {
+        if self.drag.is_some() {
+            return;
+        }
+        self.picked = Arc::new(points_of(value).into_iter().collect());
+        (self.focus, self.click) = (None, None);
     }
 
     /// The picked points of the meshes `shown` accepts, filled, and the focused point's handles
@@ -336,9 +397,9 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use crate::{PointerEvent, PointerKind, Tool};
+    use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
-    use vectorcraft_geom::{Affine, Rect};
 
     /// The rectangle of [`doc_with_rect`] (100..200 square) in a 1×1 mesh envelope.
     fn doc_with_envelope() -> (Document, NodeId) {
@@ -431,6 +492,94 @@ mod tests {
             vec![Action::Preview("object.mesh.movePoint".into(), json!({"id": e.0, "index": 2, "x": 90.0, "y": 210.0}))]
         );
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 90.0, 210.0)), vec![Action::Commit]);
+    }
+
+    /// Highlight anchors on mouse over marks points on selected mesh and warp envelopes.
+    /// On the mesh envelope, the focused point's handle takes the press and clears the ring.
+    #[test]
+    fn direct_selection_highlights_a_selected_envelopes_point_but_not_a_handle() {
+        let (d, e) = doc_with_envelope();
+        let mut s = Selection::default();
+        s.set([e]);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let point = Point::new(200.0, 100.0);
+        let ring_at_point = |t: &crate::direct::DirectSelectionTool, c: &ToolContext, point: Point| {
+            t.overlays(c).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(point) < 1e-6))
+        };
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 202.0, 101.0));
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, filled: false, .. } if *p == point)));
+        assert!(ring_at_point(&t, &c, point), "hovering the mesh envelope point shows its ring");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, point.x, point.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, point.x, point.y));
+        let handle = t.overlays(&c).into_iter().find_map(|o| match o {
+            Overlay::Handle { p, .. } => Some(p),
+            _ => None,
+        });
+        let handle = handle.expect("the clicked point is focused and shows a handle");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, point.x, point.y));
+        assert!(ring_at_point(&t, &c, point), "the focused point still shows its ring on hover");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, handle.x, handle.y));
+        assert!(!ring_at_point(&t, &c, point), "hovering the focused point's handle clears the ring");
+
+        let (d, e) = doc_with_warp();
+        s.set([e]);
+        let c = cx(&d, &s, &p);
+        let point = grid_of(d.node(e).unwrap()).unwrap().points[6].p;
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        assert!(!ring_at_point(&t, &c, point), "the warp envelope point has no ring before hovering");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, point.x, point.y));
+        assert!(ring_at_point(&t, &c, point), "hovering the warp envelope point shows its ring");
+    }
+
+    /// The rectangle of [`doc_with_rect`] in an arc warp envelope.
+    fn doc_with_warp() -> (Document, NodeId) {
+        let (mut d, e) = doc_with_envelope();
+        if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(e).map(|n| &mut n.kind) {
+            **kind =
+                EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
+        }
+        (d, e)
+    }
+
+    /// The Mesh tool and Direct Selection drag a warp envelope's points (on its grid) and the
+    /// clicked point's handles, as they do a mesh envelope's; while its contents are edited, its
+    /// points take no press.
+    #[test]
+    fn the_mesh_tool_and_direct_selection_drag_warp_envelope_points() {
+        let (mut d, e) = doc_with_warp();
+        let grid = grid_of(d.node(e).unwrap()).unwrap().into_owned();
+        assert_eq!(Some(&grid), warp_grid(d.node(e).unwrap()).as_ref());
+        let mut s = Selection::default();
+        s.set([e]);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let tools: [(&str, Box<dyn Tool>); 2] =
+            [("mesh", crate::meshblend::create("mesh").unwrap()), ("directSelection", Box::new(crate::direct::DirectSelectionTool::new(false)))];
+        let (i, q) = (6, grid.points[6].clone());
+        for (what, mut t) in tools {
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, q.p.x, q.p.y)), vec![Action::Begin("Move Mesh Point".into())], "{what}");
+            assert_eq!(
+                t.pointer(&c, &PointerEvent::new(PointerKind::Drag, q.p.x + 10.0, q.p.y - 10.0)),
+                vec![Action::Preview("object.mesh.movePoint".into(), json!({"id": e.0, "index": i, "x": q.p.x + 10.0, "y": q.p.y - 10.0}))],
+                "{what}"
+            );
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, q.p.x + 10.0, q.p.y - 10.0)), vec![Action::Commit], "{what}");
+            // The clicked point's handle.
+            let end = q.p + q.handles[0];
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, end.x, end.y)), vec![Action::Begin("Move Mesh Point".into())], "{what}");
+            let drag = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, end.x + 5.0, end.y));
+            assert!(matches!(&drag[..], [Action::Preview(id, p)] if id == "object.mesh.movePoint" && p["handle"] == json!(0)), "{what}: {drag:?}");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Up, end.x + 5.0, end.y));
+        }
+        if let Some(NodeKind::Envelope { editing, .. }) = d.node_mut(e).map(|n| &mut n.kind) {
+            *editing = true;
+        }
+        assert!(grid_of(d.node(e).unwrap()).is_none(), "Edit Contents: no envelope points");
+        let c = cx(&d, &s, &p);
+        let mut t = crate::meshblend::create("mesh").unwrap();
+        assert_ne!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, q.p.x, q.p.y)), vec![Action::Begin("Move Mesh Point".into())]);
     }
 
     #[test]
@@ -576,5 +725,85 @@ mod tests {
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
         assert_eq!(out, vec![Action::Exec("select.set".into(), json!({"ids": [m.0]})), Action::Begin("Move Mesh Points".into())]);
         assert_eq!(picked(&t), set(&[(100.0, 100.0), (150.0, 100.0), (100.0, 150.0), (150.0, 150.0)]));
+    }
+
+    /// Direct Selection's Shift-marquee that picks the first points of a mesh inside a selected
+    /// group adds the mesh to the selection instead of toggling it out of the group's, and one that
+    /// takes its last picked point away toggles it.
+    #[test]
+    fn a_shift_marquee_round_mesh_points_inside_a_selected_group_keeps_the_mesh_selected() {
+        let (mut d, m) = doc_with_mesh();
+        let mesh = d.node(m).cloned().unwrap();
+        d.remove(m).unwrap();
+        let (g, l) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(l), 0, Node::group(g, vec![Arc::new(mesh)])).unwrap();
+        let p = paint();
+        let mut s = Selection::default();
+        s.set([g]);
+        let marquee = |t: &mut crate::direct::DirectSelectionTool, s: &Selection| {
+            let c = cx(&d, s, &p);
+            t.pointer(&c, &shift(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &shift(PointerKind::Drag, 110.0, 110.0));
+            t.pointer(&c, &shift(PointerKind::Up, 110.0, 110.0))
+        };
+        let many = |items: Value, mode: &str| Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": mode}));
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        let item = json!([{"id": m.0, "anchors": []}]);
+        assert_eq!(marquee(&mut t, &s), [many(json!([]), "toggle"), many(item.clone(), "add")]);
+        assert_eq!(picked(&t).len(), 1);
+        // The Lasso's Alt-drag round points that are not picked leaves the mesh selected, and one
+        // round its last picked point deselects it.
+        let mut lasso = crate::xform::LassoTool::default();
+        let subtract = |t: &mut crate::xform::LassoTool| {
+            let c = cx(&d, &s, &p);
+            let alt = |kind, x, y| PointerEvent::new(kind, x, y).with_mods(Mods { alt: true, ..Mods::default() });
+            t.pointer(&c, &alt(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 130.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 90.0, 130.0));
+            t.pointer(&c, &alt(PointerKind::Up, 90.0, 130.0))
+        };
+        assert_eq!(subtract(&mut lasso), [many(json!([]), "subtract")]);
+        lasso.set_option("meshPoints", &t.options()["meshPoints"]);
+        assert_eq!(subtract(&mut lasso), [many(item.clone(), "subtract")]);
+        let mut both = s.clone();
+        both.add(m);
+        assert_eq!(marquee(&mut t, &both), [many(item, "toggle")]);
+        assert!(picked(&t).is_empty());
+    }
+
+    /// The tools that pick mesh points pick again the points a `meshPoints` option lists (those the
+    /// Eyedropper held), leaving malformed entries out; Group Selection picks none.
+    #[test]
+    fn mesh_point_tools_take_back_the_eyedroppers_picks() {
+        let points = json!([{"id": 7, "index": 2}, {"id": 7}, {"id": 7, "index": 0}]);
+        for id in ["mesh", "directSelection", "lasso", crate::addons::polygonal_lasso::ID] {
+            let mut t = crate::create(id);
+            t.set_option("meshPoints", &points);
+            assert_eq!(picked(&*t), [0, 2], "{id}");
+            t.set_option("meshPoints", &json!([]));
+            assert!(picked(&*t).is_empty(), "{id}");
+        }
+        let mut t = crate::create("groupSelection");
+        t.set_option("meshPoints", &points);
+        assert!(picked(&*t).is_empty(), "Group Selection");
+    }
+
+    #[test]
+    fn mesh_readers_keep_a_snapshot_across_point_changes() {
+        let points = json!([{"id": 7, "index": 2}, {"id": 7}, {"id": 7, "index": 0}]);
+        for tool_id in ["mesh", "directSelection", "lasso", crate::addons::polygonal_lasso::ID] {
+            let mut tool = crate::create(tool_id);
+            tool.set_option("meshPoints", &points);
+            let first = tool.mesh_point_selection().expect("mesh tools expose their point selection").clone();
+            assert!(Arc::ptr_eq(&first, tool.mesh_point_selection().unwrap()));
+            assert_eq!(first.iter().copied().collect::<Vec<_>>(), [(NodeId(7), 0), (NodeId(7), 2)]);
+            assert_eq!(picked(&*tool), [0, 2]);
+
+            tool.set_option("meshPoints", &json!([{"id": 7, "index": 1}]));
+            let current = tool.mesh_point_selection().unwrap();
+            assert!(!Arc::ptr_eq(&first, current));
+            assert_eq!(current.iter().copied().collect::<Vec<_>>(), [(NodeId(7), 1)]);
+            assert_eq!(first.len(), 2);
+        }
     }
 }

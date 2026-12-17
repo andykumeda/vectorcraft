@@ -1,8 +1,9 @@
 use super::*;
 
-/// XML 1.0 literal attribute whitespace is normalized to spaces; references retain the value.
+/// Escape a double-quoted attribute, retaining VectorCraft's apostrophe entity spelling.
 pub(super) fn xml_attr_escape(s: &str) -> String {
-    xml_escape(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
+    let escaped = craft_xml::esc_attr(s);
+    if escaped.contains('\'') { escaped.replace('\'', "&apos;") } else { escaped }
 }
 
 /// Escape type for XML content. Characters XML 1.0 does not allow are dropped, except the line
@@ -12,25 +13,19 @@ pub(super) fn xml_text(s: &str) -> String {
         .chars()
         .filter_map(|c| match c {
             '\u{b}' | '\u{c}' => Some(' '),
-            c if valid_xml_value(c.encode_utf8(&mut [0; 4])) => Some(c),
+            c if craft_xml::is_xml_char(c) => Some(c),
             _ => None,
         })
         .collect();
     xml_escape(&s)
 }
 
-/// `s` without the characters XML 1.0 does not allow, ready for a double-quoted attribute.
-pub(super) fn xml_attr_valid(s: &str) -> String {
-    let s: String = s.chars().filter(|c| valid_xml_value(c.encode_utf8(&mut [0; 4]))).collect();
-    xml_attr_escape(&s)
-}
-
 pub(super) fn valid_xml_value(s: &str) -> bool {
-    s.chars().all(|c| matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+    s.chars().all(craft_xml::is_xml_char)
 }
 
 /// An XML name without a colon (an NCName): a letter or `_`, then [`xml_name_char`]s.
-fn xml_ncname(s: &str) -> bool {
+pub(super) fn xml_ncname(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(xml_name_char)
 }
@@ -88,7 +83,7 @@ fn dublin_core(doc: &Document) -> Vec<(&'static str, String)> {
     let info = &doc.metadata;
     let mut terms = vec![("format", "image/svg+xml".to_string())];
     let created = info.created.map(vectorcraft_doc::metadata::iso8601).unwrap_or_default();
-    let fields = [("title", doc.title.as_str()), ("creator", info.author.as_str()), ("description", info.description.as_str())];
+    let fields = [("title", doc.info_title()), ("creator", info.author.as_str()), ("description", info.description.as_str())];
     let rights = [("rights", info.copyright_notice.as_str()), ("rights", info.copyright_url.as_str()), ("date", created.as_str())];
     let keywords = info.keywords.iter().map(|k| ("subject", k.as_str()));
     terms.extend(fields.into_iter().chain(keywords).chain(rights).filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k, v.to_string())));
@@ -111,7 +106,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn num(&self, v: f64) -> String {
-        fmt_num(v, self.opts.decimals)
+        fmt_num(v, self.decimals)
     }
 
     pub(super) fn indent(&self, depth: usize) -> String {
@@ -164,14 +159,36 @@ impl Writer<'_> {
     }
 
     /// Reserve ids for every named object up front so generated def ids never collide with them.
+    /// Symbols' art takes no ids, also where the drawing holds it placed by an instance (every
+    /// instance of the symbol writes it).
     pub(super) fn assign_name_ids(&mut self) {
         if self.opts.object_ids == ObjectIds::Minimal {
             return;
         }
+        let mut art = HashSet::new();
+        for s in &self.doc.symbols {
+            s.art.walk(&mut |n| {
+                art.insert(n.id);
+            });
+        }
+        // Unpainted clip geometry is emitted only inside an anonymous clip definition.
+        // Its name must not reserve the identity of the visible art split from it.
+        // Track the node itself: combined documents can reuse a numeric id for a layer.
+        let mut unpainted_clips = HashSet::new();
+        self.doc.walk(|n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
+            {
+                let paint = clip.clip_paint();
+                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                    unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
+                }
+            }
+        });
         let mut named: Vec<(NodeId, String)> = Vec::new();
         self.doc.walk(|n| {
             // Ruler guides are not written, so their names reserve no id.
-            if n.is_ruler_guide() {
+            if n.is_ruler_guide() || art.contains(&n.id) || unpainted_clips.contains(&std::ptr::from_ref(n)) {
                 return;
             }
             if let Some(name) = &n.name {
@@ -189,10 +206,13 @@ impl Writer<'_> {
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers also retain their import marker.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous {
+        if self.anonymous || self.suppress_identity {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
+        if let Some(id) = self.names.get(&n.id).filter(|_| !self.bound.is_empty()).cloned() {
+            self.note_bound(n.id, &id);
+        }
         if let (Some(id), Some(name)) = (self.names.get(&n.id), n.name.as_deref())
             && name != id
         {
@@ -362,11 +382,12 @@ impl Writer<'_> {
         i
     }
 
-    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]) and the
-    /// native document ([`ExportOptions::preserve_editing`]) with the [`body_hash`] of the markup
-    /// around this element.
+    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]), and with
+    /// [`ExportOptions::preserve_editing`] the document's units and ruler guides and the native
+    /// document with the [`body_hash`] of the markup around this element.
     pub(super) fn metadata(&self, out: &mut String, native: Option<(&[u8], String)>) {
-        if !self.opts.metadata && native.is_none() {
+        let settings = self.settings();
+        if !self.opts.metadata && native.is_none() && settings.is_empty() {
             return;
         }
         let nl = if self.opts.minify { "" } else { "\n" };
@@ -385,6 +406,9 @@ impl Writer<'_> {
             line(3, "</rdf:Description>");
             line(2, "</rdf:RDF>");
         }
+        for (depth, s) in &settings {
+            line(*depth, s);
+        }
         if let Some((bytes, hash)) = native {
             line(
                 2,
@@ -397,10 +421,79 @@ impl Writer<'_> {
         line(1, "</metadata>");
     }
 
+    /// The `<vectorcraft:settings>` lines (depth, markup) that [`ExportOptions::preserve_editing`]
+    /// writes beside the native document: the document's units and its ruler guides in SVG user
+    /// units, which an import of the SVG as plain art restores when the native document is not
+    /// used. With one artboard written, a guide of another artboard is left out, as is its art.
+    /// With the bounds of all art written, every guide is kept, and artboard guides stay artboard
+    /// guides only when the document has one artboard (the file holds one). None without Preserve
+    /// Editing, and when there is nothing to keep (pixels with root dimensions that reopen in
+    /// pixels, and no guides).
+    fn settings(&self) -> Vec<(usize, String)> {
+        let doc = self.doc;
+        if !self.opts.preserve_editing {
+            return vec![];
+        }
+        let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
+        let keep_artboard = board.is_some() || doc.artboards.len() == 1;
+        let guides: Vec<_> = doc
+            .ruler_guides()
+            .into_iter()
+            .filter(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)))
+            .collect();
+        let root_reopens_in_pixels = self.opts.responsive || self.opts.units.is_none_or(|u| u == crate::SizeUnit::Px);
+        if doc.units == vectorcraft_doc::Unit::Pixels && root_reopens_in_pixels && guides.is_empty() {
+            return vec![];
+        }
+        let units = doc.units.key();
+        let open = format!("<vectorcraft:settings xmlns:vectorcraft=\"{EDITING_NS}\" units=\"{units}\"");
+        if guides.is_empty() {
+            return vec![(2, format!("{open}/>"))];
+        }
+        let mut lines = vec![(2, format!("{open}>"))];
+        for g in guides {
+            let mut s = if g.slant().is_some() {
+                // An angled guide keeps its line: its angle, and its distance from the file's origin square to it.
+                let Some(line) = g.mapped(self.xf) else { continue };
+                let pos = self.num(line.pos);
+                match line.slant() {
+                    Some(angle) => format!("<vectorcraft:guide orientation=\"angled\" position=\"{pos}\" angle=\"{angle}\""),
+                    None => {
+                        format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if line.vertical { "vertical" } else { "horizontal" })
+                    }
+                }
+            } else {
+                let at = self.xf * Point::new(g.pos, g.pos);
+                let pos = self.num(if g.vertical { at.x } else { at.y });
+                format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" })
+            };
+            if g.artboard.is_some() && keep_artboard {
+                s.push_str(" artboard=\"true\"");
+            }
+            if let Some(name) = g.name.as_deref().filter(|name| valid_xml_value(name)) {
+                s.push_str(&format!(" name=\"{}\"", xml_attr_escape(name)));
+            }
+            if g.hidden {
+                s.push_str(" hidden=\"true\"");
+            }
+            if g.locked {
+                s.push_str(" locked=\"true\"");
+            }
+            // The layer by name: the layers reopen as new objects.
+            if let Some(name) = g.layer.and_then(|id| doc.node(id)).and_then(|n| n.name.as_deref()).filter(|n| valid_xml_value(n)) {
+                s.push_str(&format!(" layer=\"{}\"", xml_attr_escape(name)));
+            }
+            s.push_str("/>");
+            lines.push((3, s));
+        }
+        lines.push((2, "</vectorcraft:settings>".into()));
+        lines
+    }
+
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
         let mut s = String::new();
         // Each point as "x y", appended in place (no string per number or per point).
-        let dec = self.opts.decimals;
+        let dec = self.decimals;
         let pt = |s: &mut String, p: Point| {
             let p = m * p;
             crate::push_num(s, p.x, dec);
@@ -473,9 +566,9 @@ impl Writer<'_> {
                 if i > 0 {
                     s.push(' ');
                 }
-                crate::push_num(&mut s, q.x, self.opts.decimals);
+                crate::push_num(&mut s, q.x, self.decimals);
                 s.push(',');
-                crate::push_num(&mut s, q.y, self.opts.decimals);
+                crate::push_num(&mut s, q.y, self.decimals);
             }
             s.push('"');
             Some((tag, s))
@@ -496,9 +589,9 @@ impl Writer<'_> {
     /// quarter a cubic with handles [`KAPPA`] of the radii long), within the written precision:
     /// `<circle>` when its radii are written the same, else `<ellipse>`.
     fn ellipse_shape(&self, sp: &SubPath, m: Affine) -> Option<(&'static str, String)> {
-        let tol = 10f64.powi(-i32::from(self.opts.decimals));
-        let (anchors, closed) = (sp.anchors.as_slice(), sp.closed);
-        let [a0, a1, a2, a3] = anchors else { return None };
+        let tol = 10f64.powi(-i32::from(self.decimals));
+        let (anchors, closed) = (sp.anchors.contiguous(), sp.closed);
+        let [a0, a1, a2, a3] = &*anchors else { return None };
         let [p0, p1, p2, p3] = [a0.p, a1.p, a2.p, a3.p].map(|p| m * p);
         let c = p0.midpoint(p2);
         let near = |a: f64, b: f64| (a - b).abs() <= tol;
@@ -525,9 +618,30 @@ impl Writer<'_> {
         })
     }
 
+    /// Note `w`, once, about something of the document that the file leaves out or that reaches
+    /// it changed ([`crate::Output::warnings`]). A note about an option goes to [`Self::note_setting`].
     pub(super) fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
+        }
+    }
+
+    /// Note how many CMYK, Lab and spot colors [`Self::note_color`] saw written as sRGB, in one
+    /// warning; nothing when there were none.
+    pub(super) fn warn_converted_colors(&mut self) {
+        let w = match self.converted_colors.len() {
+            0 => return,
+            1 => "SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB".to_string(),
+            n => format!("SVG has only RGB colors: {n} CMYK, Lab or spot colors are written as sRGB"),
+        };
+        self.warn(&w);
+    }
+
+    /// Note `w`, once, about an option that wasn't applied or was applied another way while the
+    /// art reaches the file as it looks ([`crate::Output::setting_notes`]).
+    pub(super) fn note_setting(&mut self, w: &str) {
+        if !self.setting_notes.iter().any(|x| x == w) {
+            self.setting_notes.push(w.to_string());
         }
     }
 }

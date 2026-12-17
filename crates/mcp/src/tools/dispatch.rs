@@ -4,6 +4,8 @@ use super::handlers::{
     select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
+use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_engine::cmd::filter_command_catalog;
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -16,8 +18,34 @@ pub(super) const BRIEF: &str = "Leave out each command's params description and 
 pub(super) const MAX_SIDE_WINDOW: &str =
     "Window capture only: longest side of the returned image in pixels; a larger capture is scaled down to it (default: the full capture)";
 
+/// The `viewport` argument of the window captures.
+pub(super) const VIEWPORT_WINDOW: &str = "Window capture only: the window to capture: \"main\" (default), \"preferences\" for the Preferences window, or the id of a panel in a floating window (\"swatches\"); a window that is not open is an error";
+
 /// The `traceViews` argument of the artboard renders.
 pub(super) const TRACE_VIEWS: &str = "Draw Image Trace objects in the view set with imageTrace.setView (outlines, the source image…), as the app's window does; by default they draw their tracing result, as exports do";
+
+/// The `text_wrap` tool's `release` and its `offset` and `invert` for `object.textWrap.make`, checked
+/// before the tool changes the selection: an omitted or null value is left out, an `offset` that is
+/// not a number or lies outside [`vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE`] is an error, and so is
+/// an `invert` or `release` that is not true or false.
+fn text_wrap_args(a: &Args) -> Result<(bool, Value), String> {
+    let mut p = json!({});
+    for k in ["offset", "invert", "release"] {
+        let Some(v) = a.get(k).filter(|v| !v.is_null()) else { continue };
+        if k == "offset" {
+            let range = vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE;
+            let n = v.as_f64().ok_or_else(|| format!("`{k}` must be a number, not {v}"))?;
+            if !range.contains(&n) {
+                return Err(format!("`{k}` must be from {} to {}", range.start(), range.end()));
+            }
+        } else if !v.is_boolean() {
+            return Err(format!("`{k}` must be true or false"));
+        }
+        p[k] = v.clone();
+    }
+    let release = p.as_object_mut().and_then(|m| m.remove("release")).is_some_and(|v| v == true);
+    Ok((release, p))
+}
 
 /// `traceViews`: false when absent.
 pub(super) fn trace_views(a: &Args) -> Result<bool, String> {
@@ -25,51 +53,6 @@ pub(super) fn trace_views(a: &Args) -> Result<bool, String> {
         None => Ok(false),
         Some(v) => v.as_bool().ok_or_else(|| "`traceViews` must be a boolean".into()),
     }
-}
-
-/// The command catalogue narrowed by the listing tools' arguments: `filter` (or `query`) on the
-/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
-/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
-fn filter_commands(all: Value, a: &Args) -> Value {
-    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
-    let needle = text("filter").or_else(|| text("query"));
-    let in_menu = text("menu");
-    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
-    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
-    let Value::Array(list) = all else { return all };
-    let menu_path = |c: &Value, sep: &str| {
-        c.get("menu")
-            .and_then(Value::as_array)
-            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
-            .unwrap_or_default()
-            .to_lowercase()
-    };
-    let hit = |c: &Value| {
-        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
-            return false;
-        }
-        if let Some(m) = &in_menu
-            && !menu_path(c, " > ").contains(m.as_str())
-        {
-            return false;
-        }
-        let Some(n) = &needle else { return true };
-        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
-        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
-    };
-    Value::Array(
-        list.into_iter()
-            .filter(hit)
-            .map(|mut c| {
-                if brief && let Some(o) = c.as_object_mut() {
-                    for key in ["params", "schema", "inputSchema"] {
-                        o.remove(key);
-                    }
-                }
-                c
-            })
-            .collect(),
-    )
 }
 
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, String> {
@@ -90,11 +73,12 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "command_list" => {
             let all = b.call("engine.commands", json!({}))?;
+            // A connected app may predate filtered control requests. Filter its ordinary catalogue here.
             let mut filters = a.clone();
             if let Some(v) = filters.remove("enabled_only") {
                 filters.insert("enabledOnly".into(), v);
             }
-            j(filter_commands(all, &filters))
+            j(filter_command_catalog(all, &Value::Object(filters)))
         }
         "command_batch" => command_batch(b, a),
         "render_preview" => render_preview(b, a),
@@ -105,7 +89,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "list_commands" => {
             let all = b.call("engine.commands", json!({}))?;
-            let list = filter_commands(all, a);
+            let list = filter_command_catalog(all, &Value::Object(a.clone()));
             j(json!({"count": list.as_array().map_or(0, Vec::len), "commands": list}))
         }
         "command_run" | "run_command" | "invoke_menu" => {
@@ -134,7 +118,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             for (i, e) in events.iter().enumerate() {
                 let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
                 if crate::headless::pointer_kind(kind).is_none() {
-                    return Err(format!("event {i}: unknown kind `{kind}` (down, drag, up, move, doubleclick)"));
+                    return Err(format!("event {i}: unknown kind `{kind}` (down, drag, up, move, doubleclick, tripleclick)"));
                 }
                 if !e.get("x").is_some_and(Value::is_number) || !e.get("y").is_some_and(Value::is_number) {
                     return Err(format!("event {i}: numeric `x` and `y` required"));
@@ -172,11 +156,16 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             if !["fill", "stroke", "strokeWidth"].iter().any(|k| a.contains_key(*k)) {
                 return Err("give at least one of `fill`, `stroke`, `strokeWidth`".into());
             }
-            let (applied, objects) = apply_paint(b, a, a.get("ids").cloned())?;
+            let (applied, objects, unpainted) = apply_paint(b, a, a.get("ids").cloned())?;
             let mut reply = json!({"applied": applied, "objects": objects});
             if objects == 0 {
                 reply["note"] = json!(
-                    "no object was painted (nothing selected, or `ids` is empty or holds no object this paint applies to): only the paint for new art changed"
+                    "no object was painted (nothing selected, the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no `ids` were given, or `ids` is empty or holds no object this paint applies to): only the paint for new art changed"
+                );
+            } else if !unpainted.is_empty() {
+                reply["unpainted"] = json!(unpainted);
+                reply["note"] = json!(
+                    "the commands in `unpainted` painted no object: no given or selected object takes that paint, or, for a fill, the Shape Builder is the active tool and no `ids` were given, and the fill changed for new art only"
                 );
             }
             j(reply)
@@ -203,6 +192,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("ui.set", json!({"panel": req_str(a, "panel")?}))?)
         }
         "screenshot" => screenshot(b, a),
+        craft::control::agents::FOLDERS_TOOL => j(b.call(crate::agents::FOLDERS_METHOD, json!({}))?),
         "open_file" => {
             let path = absolute_path(b, req_str(a, "path")?)?;
             let mut p = json!({"path": path});
@@ -264,7 +254,15 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             select_ids(b, a)?;
             j(exec(b, &format!("object.pathfinder.{}", req_str(a, "operation")?), json!({}))?)
         }
-        "transform" => j(transform(b, a)?),
+        "transform" => {
+            // Validate all numeric steps before the handler changes selection or runs a step.
+            for field in ["dx", "dy", "rotate", "scale", "scaleX", "scaleY", "shear"] {
+                if a.get(field).is_some_and(|value| !value.is_null() && value.as_f64().is_none()) {
+                    return Err(format!("`{field}` must be a number"));
+                }
+            }
+            j(transform(b, a)?)
+        }
         "create_graph" => {
             let mut p = Value::Object(a.clone());
             if p.get("type").is_none() {
@@ -273,15 +271,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(exec(b, "graph.create", p)?)
         }
         "text_wrap" => {
+            let (release, p) = text_wrap_args(a)?;
             select_ids(b, a)?;
-            if a.get("release").and_then(Value::as_bool) == Some(true) {
+            if release {
                 return j(exec(b, "object.textWrap.release", json!({}))?);
-            }
-            let mut p = json!({});
-            for k in ["offset", "invert"] {
-                if let Some(v) = a.get(k) {
-                    p[k] = v.clone();
-                }
             }
             j(exec(b, "object.textWrap.make", p)?)
         }
@@ -458,8 +451,17 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let png = vectorcraft_format::base64_decode(encoded).ok_or("renderer returned bad base64")?;
     // The render was asked for at most 4096 a side.
     let img = super::handlers::decode_png(&png, 8192).map_err(|e| format!("read preview: {e}"))?;
-    let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| format!("encode preview: {e}"))?;
-    Ok(image_result(out.get_ref(), json!({"width":img.width(),"height":img.height()})))
+    let img = if img.width() > max || img.height() > max { fitted(img, max, max, Resample::Average) } else { img };
+    let rgba = img.to_rgba8();
+    let raw = craft_image_codecs::Image::from_raw(
+        rgba.width(),
+        rgba.height(),
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        rgba.into_raw(),
+    )
+    .map_err(|e| format!("encode preview: {e}"))?;
+    let out = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+        .map_err(|e| format!("encode preview: {e}"))?;
+    Ok(image_result(&out, json!({"width":img.width(),"height":img.height()})))
 }
