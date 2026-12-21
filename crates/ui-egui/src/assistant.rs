@@ -1,7 +1,10 @@
 //! Shared assistant panel and its opt-in live-tool bridge.
 use crate::VectorcraftApp;
+#[cfg(not(target_arch = "wasm32"))]
 use craft_assistant_ui::assistant::State;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::json;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod host;
@@ -25,9 +28,6 @@ pub(crate) fn next_request(_: &mut VectorcraftApp) -> Option<(craft::automation:
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn keep_channel(_: &mut VectorcraftApp) {}
-
-#[cfg(target_arch = "wasm32")]
 pub(crate) fn withdraw_stale_input(_: &mut VectorcraftApp, _: &craft::ui::runtime::windows::WindowHost) {}
 
 #[derive(Default)]
@@ -43,6 +43,7 @@ pub(crate) struct Assistant {
     pub window: Option<Option<(u64, u32)>>,
     pub epoch: u64,
     pub views_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     pub widget: State,
     pub ctx: Option<egui::Context>,
     #[cfg(not(target_arch = "wasm32"))]

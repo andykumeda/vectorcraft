@@ -20,8 +20,6 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 
 [dependencies]
-# Keep the installed assistant widget while core UI tracks the official release.
-craft-assistant-ui = { package = "craft-ui", git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3", features = ["serde"] }
 craft = { workspace = true, features = [
     "ui",
     "automation",
@@ -92,6 +90,8 @@ sha2 = { version = "0.10", default-features = false }
 # Agents in the open window (`src/agents.rs`): the ArtCraft Launcher's switch, the link host with its control
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
 craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents"] }
+# Keep the installed assistant widget while core UI tracks the official release (desktop only: the web build has no assistant).
+craft-assistant-ui = { package = "craft-ui", git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3", features = ["serde"] }
 craft-assistant = { git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3" }
 craft-ai-core = { git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3" }
 craft-ai-native = { git = "https://github.com/andykumeda/craft-libs", rev = "476bd7ebd087aa057e04e41543994ee5fd1a3bb3" }
