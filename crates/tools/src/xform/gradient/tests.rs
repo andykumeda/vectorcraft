@@ -111,14 +111,41 @@ fn the_end_handle_changes_only_the_end_and_the_start_moves_both() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut t = GradientTool::default();
-    t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(220.0, 170.0)))).clone();
+    // Alt-drag moves the end freely: the length and the angle change together.
+    t.pointer(&cx, &with(ALT, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(220.0, 170.0))))).clone();
     assert_eq!((point(&v["start"]), point(&v["end"])), (Point::new(100.0, 150.0), Point::new(220.0, 170.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(220.0, 170.0))), vec![Action::Commit]);
     // The start handle moves the whole vector.
     t.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
     let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(110.0, 140.0)))).clone();
     assert_eq!((point(&v["start"]), point(&v["end"])), (Point::new(110.0, 140.0), Point::new(210.0, 140.0)));
+}
+
+/// A plain drag of the end handle changes only the length: the end stays on the bar's line, with
+/// Shift too, never nearer the start than `MIN_LENGTH`, and it does not snap to a target off
+/// that line.
+#[test]
+fn a_plain_drag_of_the_end_handle_changes_only_the_length() {
+    let (d, s) = graded(two());
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GradientTool::default();
+    let drag = |t: &mut GradientTool, m: Mods, to: Point| {
+        t.pointer(&cx, &with(m, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+        let v = preview(&t.pointer(&cx, &with(m, ev(PointerKind::Drag, to)))).clone();
+        let guides = t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { .. }));
+        t.pointer(&cx, &with(m, ev(PointerKind::Up, to)));
+        (point(&v["start"]), point(&v["end"]), guides)
+    };
+    let start = Point::new(100.0, 150.0);
+    assert_eq!(drag(&mut t, Mods::default(), Point::new(220.0, 170.0)), (start, Point::new(220.0, 150.0), false));
+    assert_eq!(drag(&mut t, SHIFT, Point::new(230.0, 100.0)), (start, Point::new(230.0, 150.0), false));
+    // Near the rectangle's corner, off the line: no snap.
+    assert_eq!(drag(&mut t, Mods::default(), Point::new(202.0, 197.0)), (start, Point::new(202.0, 150.0), false));
+    // Dragged back past the start, the end stops short of it.
+    let (_, end, _) = drag(&mut t, Mods::default(), Point::new(60.0, 160.0));
+    assert!(end.distance(Point::new(100.0 + cx.tol(MIN_LENGTH), 150.0)) < 1e-9, "{end:?}");
 }
 
 #[test]
@@ -140,9 +167,9 @@ fn handles_snap_to_anchors_and_shift_uses_the_constrain_angle() {
     let p = paint();
     let mut cx = cx(&d, &s, &p);
     let mut t = GradientTool::default();
-    // The end handle dragged near the rectangle's corner lands on it, with a guide label.
-    t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(202.0, 197.0)))).clone();
+    // The end handle Alt-dragged near the rectangle's corner lands on it, with a guide label.
+    t.pointer(&cx, &with(ALT, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(202.0, 197.0))))).clone();
     assert_eq!(point(&v["end"]), Point::new(200.0, 200.0));
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
     t.pointer(&cx, &ev(PointerKind::Up, Point::new(202.0, 197.0)));
@@ -156,12 +183,13 @@ fn handles_snap_to_anchors_and_shift_uses_the_constrain_angle() {
     let v = preview(&t.pointer(&cx2, &ev(PointerKind::Drag, Point::new(150.0, 130.0)))).clone();
     assert_eq!(point(&v["start"]), Point::new(100.0, 100.0));
     t.pointer(&cx2, &ev(PointerKind::Up, Point::new(150.0, 130.0)));
-    // Constrain Angle 30: Shift gives 30 and 75 degrees (and no snapping).
+    // Constrain Angle 30: Shift with Alt gives 30 and 75 degrees (and no snapping).
     cx.constrain_angle = 30.0;
     let angle = |v: &Value| GradientGeom { start: point(&v["start"]), end: point(&v["end"]), aspect: 1.0, focal: None }.angle_deg();
+    let shift_alt = Mods { alt: true, ..SHIFT };
     for (to, want) in [(Point::new(190.0, 100.0), 30.0), (Point::new(125.0, 60.0), 75.0)] {
-        t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-        let v = preview(&t.pointer(&cx, &with(SHIFT, ev(PointerKind::Drag, to)))).clone();
+        t.pointer(&cx, &with(shift_alt, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+        let v = preview(&t.pointer(&cx, &with(shift_alt, ev(PointerKind::Drag, to)))).clone();
         assert!((angle(&v) - want).abs() < 1e-9, "{want}: {v}");
         t.pointer(&cx, &ev(PointerKind::Up, to));
     }
@@ -274,8 +302,7 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
 fn a_click_on_a_dynamic_instance_with_a_picked_object_names_no_object() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, Symbol};
-    let square =
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let square = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let art = Node::group(NodeId(0), vec![Arc::new(square)]);
     let (mut d, _) = doc_with_rect();
     d.symbols.push(Symbol { dynamic: true, name: "One".into(), art: Arc::new(art) });
@@ -342,6 +369,252 @@ fn annotator_follows_the_active_appearance_item() {
 }
 
 #[test]
+fn active_row_resolves_only_the_first_object_with_a_matching_gradient() {
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let p = paint();
+    let lookups = |d: &Document, s: &Selection| {
+        let mut context = cx(d, s, &p);
+        context.appearance_item = Some(0);
+        let before = vectorcraft_doc::path_lookups();
+        assert!(Annotator::of(&context).is_some());
+        vectorcraft_doc::path_lookups() - before
+    };
+    let single = lookups(&d, &s);
+    for _ in 0..64 {
+        let id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, Node::path(id, path.clone(), vectorcraft_doc::Appearance::default_art())).unwrap();
+        s.add(id);
+    }
+    // With other objects selected, the first paint owner can need one additional ancestry lookup.
+    assert!(lookups(&d, &s) <= single + 1);
+}
+
+fn select_parent(d: &mut Document, s: &mut Selection) -> NodeId {
+    let child = d.remove(s.objects[0]).unwrap();
+    let group = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::group(group, vec![child])).unwrap();
+    s.add(group);
+    group
+}
+
+#[test]
+fn active_row_uses_the_selected_groups_index_when_the_child_is_selected_first() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red.clone()];
+    let gradient = Gradient::new(GradientKind::Linear, three());
+    let fill = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(gradient.clone()))));
+    d.node_mut(group).unwrap().appearance.items = vec![AppearanceItem::Fill(fill), red.clone()];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+
+    let front = d.alloc_id();
+    let mut other = Node::path(front, craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)), Default::default());
+    other.appearance.items = vec![red];
+    d.insert(Some(d.layers[0].id), 1, other).unwrap();
+    s.set([s.objects[0], front, group]);
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    assert_eq!(Annotator::of(&context).unwrap().gradient, gradient);
+}
+
+#[test]
+fn click_uses_the_selected_childs_index_when_its_group_is_also_selected() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, child) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(child);
+    let group = select_parent(&mut d, &mut s);
+    let red = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+    let black = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    d.node_mut(child).unwrap().appearance.items = vec![black, red.clone()];
+    d.node_mut(group).unwrap().appearance.items = vec![red];
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    let mut t = GradientTool::default();
+    let at = Point::new(150.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!((&params["ids"], &params["item"]), (&json!([child.0]), &json!(0)));
+}
+
+#[test]
+fn active_row_leaves_out_a_child_whose_selected_group_has_a_solid_fill() {
+    for kind in [GradientKind::Linear, GradientKind::Freeform] {
+        let (mut d, mut s) = graded(two());
+        let group = select_parent(&mut d, &mut s);
+        let gradient = GradientPaint::new(Gradient::new(kind, two()));
+        d.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+        d.node_mut(group).unwrap().appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+
+        let p = paint();
+        let mut context = cx(&d, &s, &p);
+        assert_eq!(Annotator::of(&context).is_some(), kind == GradientKind::Linear);
+        assert_eq!(FreeformAnnotator::of(&context).is_some(), kind == GradientKind::Freeform);
+        context.appearance_item = Some(0);
+        assert!(Annotator::of(&context).is_none());
+        assert!(FreeformAnnotator::of(&context).is_none());
+    }
+}
+
+fn compound_with_gradient_member() -> (Document, Selection, NodeId, NodeId) {
+    use std::sync::Arc;
+    use vectorcraft_doc::Appearance;
+
+    let (mut d, s) = graded(two());
+    let member = d.remove(s.objects[0]).unwrap();
+    let sibling = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let children = vec![member, Arc::new(Node::path(sibling, path, Appearance::default_art()))];
+    let owner = d.alloc_id();
+    let mut compound = Node::new(owner, NodeKind::Compound { children, rule: Default::default() });
+    *compound.appearance = Appearance::default_art();
+    d.insert(Some(d.layers[0].id), 0, compound).unwrap();
+    (d, s, owner, sibling)
+}
+
+#[test]
+fn a_compound_members_annotator_and_click_use_the_compounds_fill_row() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s, owner, sibling) = compound_with_gradient_member();
+    let geom = GradientGeom { start: Point::new(120.0, 110.0), end: Point::new(120.0, 190.0), aspect: 1.0, focal: None };
+    let mut gp = GradientPaint::new(Gradient::new(GradientKind::Linear, three()));
+    gp.geom = Some(geom);
+    let ap = &mut d.node_mut(owner).unwrap().appearance;
+    let item = ap.items.len();
+    ap.items.push(AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(gp.clone())))));
+
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(item);
+    let a = Annotator::of(&context).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, gp.gradient);
+
+    let mut t = GradientTool::default();
+    let at = Point::new(155.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!(params["ids"], json!([owner.0]));
+    assert_eq!(params["item"], json!(item));
+    assert_eq!(point(&params["end"]) - point(&params["start"]), geom.end - geom.start);
+
+    s.add(sibling);
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(item);
+    let overlays = t.overlays(&context);
+    assert_eq!(overlays.iter().filter(|o| matches!(o, Overlay::Swatch { .. })).count(), gp.gradient.stops.len());
+}
+
+/// The active row of the first object is the row equal to it in another object, wherever it is in that stack.
+#[test]
+fn a_click_on_another_object_names_the_row_equal_to_the_active_one() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let fill = |paint: Paint| AppearanceItem::Fill(FillLayer::new(paint));
+    let red = || fill(Paint::solid(Color::rgb8(255, 0, 0)));
+    let gradient = || fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, two())))));
+    d.node_mut(s.objects[0]).unwrap().appearance.items = vec![red()];
+    let other = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0));
+    let mut n = Node::path(other, path, Appearance::default());
+    n.appearance.items = vec![gradient(), red()];
+    d.insert(Some(d.layers[0].id), 1, n).unwrap();
+    s.add(other);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.appearance_item = Some(0);
+    // The edits change the red fills, so the other object's gradient has no annotator.
+    assert!(Annotator::of(&context).is_none());
+    let mut t = GradientTool::default();
+    let at = Point::new(270.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (_, params) = exec(&actions[0]);
+    assert_eq!((&params["ids"], &params["item"]), (&json!([other.0]), &json!(1)));
+}
+
+#[test]
+fn a_solid_compound_hides_its_selected_members_gradient_annotator() {
+    let (d, mut s, _, _) = compound_with_gradient_member();
+    let p = paint();
+    assert!(Annotator::of(&cx(&d, &s, &p)).is_none());
+    s.target = Some(s.objects[0]);
+    assert!(Annotator::of(&cx(&d, &s, &p)).is_some());
+}
+
+/// A targeted layer shows the gradient of the art selected in it until one of its own rows is active.
+#[test]
+fn a_targeted_layer_shows_its_arts_gradient_until_its_own_row_is_active() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let (mut d, mut s) = graded(two());
+    let layer = d.layers[0].id;
+    d.node_mut(layer).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
+    s.target = Some(layer);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    assert!(Annotator::of(&context).is_some());
+    context.appearance_item = Some(0);
+    assert!(Annotator::of(&context).is_none());
+    // A click on the art then changes the layer's row.
+    let mut t = GradientTool::default();
+    let at = Point::new(150.0, 120.0);
+    t.pointer(&context, &ev(PointerKind::Down, at));
+    let actions = t.pointer(&context, &ev(PointerKind::Up, at));
+    let (cmd, params) = exec(&actions[0]);
+    assert_eq!(cmd, "paint.setGradientGeom");
+    assert_eq!((&params["ids"], &params["item"]), (&json!([layer.0]), &json!(0)));
+}
+
+#[test]
+fn freeform_points_drag_within_the_whole_compound() {
+    use vectorcraft_color::{Color, Freeform, FreeformPoint};
+
+    let (mut d, s, owner, _) = compound_with_gradient_member();
+    let from = Point::new(130.0, 130.0);
+    let to = Point::new(250.0, 130.0);
+    let mut gp = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    gp.freeform = Some(Freeform {
+        points: vec![FreeformPoint::new(from, Color::BLACK), FreeformPoint::new(Point::new(170.0, 170.0), Color::BLACK)],
+        ..Default::default()
+    });
+    let p = paint();
+    let member = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    d.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(member)));
+    assert!(FreeformAnnotator::of(&cx(&d, &s, &p)).is_none());
+
+    d.node_mut(owner).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gp)));
+    let context = cx(&d, &s, &p);
+    let a = FreeformAnnotator::of(&context).unwrap();
+    assert_eq!((a.id, a.freeform.points[0].at), (owner, from));
+    let mut t = GradientTool::default();
+    t.pointer(&context, &ev(PointerKind::Down, from));
+    let actions = t.pointer(&context, &ev(PointerKind::Drag, to));
+    assert!(matches!(&actions[1], Action::Preview(cmd, params) if cmd == "paint.freeform.setPoint" && point(&params["at"]) == to));
+}
+
+#[test]
 fn a_radial_shows_its_extent_ellipse_aspect_handle_and_focal_dot() {
     let (mut d, s) = graded(two());
     let n = d.node_mut(s.objects[0]).unwrap();
@@ -396,4 +669,230 @@ fn a_conic_shows_its_extent_ellipse_and_aspect_handle_without_a_focal_dot() {
         let want = 70.0f64.copysign(aspect);
         assert!((v["aspect"].as_f64().unwrap() - want).abs() < 1e-9, "{aspect}: {v}");
     }
+}
+
+/// A diamond shows its square (a corner at the end of the vector) with the aspect handle and
+/// center ring of a radial, without a focal dot. Dragging the aspect handle of one a file gave a
+/// negative aspect sets a positive one.
+#[test]
+fn a_diamond_shows_its_square_and_aspect_handle() {
+    for aspect in [0.5, -0.5] {
+        let (mut d, s) = graded(two());
+        let n = d.node_mut(s.objects[0]).unwrap();
+        let Paint::Gradient(mut g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
+        g.gradient.kind = GradientKind::Diamond;
+        g.geom.as_mut().unwrap().aspect = aspect;
+        let geom = g.geom.unwrap();
+        n.appearance.set_fill(Paint::Gradient(g));
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let o = GradientTool::default().overlays(&cx);
+        let squares: Vec<_> = o.iter().filter_map(|o| if let Overlay::Path { path, dashed: true, .. } = o { Some(path) } else { None }).collect();
+        assert_eq!(squares.len(), 1, "the square");
+        // Four straight sides through the corners: the end of the vector, the aspect handle and
+        // their mirrors about the center.
+        let corners: Vec<Point> = squares[0].elements().iter().filter_map(|e| e.end_point()).collect();
+        let u = geom.end - geom.start;
+        let w = Vec2::new(u.y, -u.x) * 0.5;
+        for want in [geom.end, geom.start - w, geom.start - u, geom.start + w] {
+            assert!(corners.iter().any(|c| c.distance(want) < 1e-9), "{aspect}: {want:?} in {corners:?}");
+        }
+        assert!(!squares[0].elements().iter().any(|e| matches!(e, craft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
+        assert!(o.contains(&Overlay::Handle { p: Point::new(100.0, 100.0), color: BAR }), "{aspect}: {o:?}");
+        let a = Annotator::of(&cx).unwrap();
+        assert_eq!(a.hit(&cx, Point::new(100.0, 100.0)), Some(Part::Aspect));
+        let mut t = GradientTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 100.0)));
+        let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 80.0)))).clone();
+        assert!((v["aspect"].as_f64().unwrap() - 70.0).abs() < 1e-9, "{aspect}: {v}");
+    }
+}
+
+/// Dragging the aspect handle of a radial a file gave a negative aspect (which the commands
+/// refuse) sets a positive one, as for a diamond: only a conic's sign mirrors it.
+#[test]
+fn a_radial_with_a_negative_aspect_drags_to_a_positive_one() {
+    let (mut d, s) = graded(two());
+    let n = d.node_mut(s.objects[0]).unwrap();
+    let Paint::Gradient(mut g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
+    g.gradient.kind = GradientKind::Radial;
+    g.geom.as_mut().unwrap().aspect = -0.5;
+    n.appearance.set_fill(Paint::Gradient(g));
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    assert_eq!(Annotator::of(&cx).unwrap().hit(&cx, Point::new(100.0, 100.0)), Some(Part::Aspect));
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 100.0)));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 80.0)))).clone();
+    assert!((v["aspect"].as_f64().unwrap() - 70.0).abs() < 1e-9, "{v}");
+}
+
+/// A gradient that repeats `n` times shows a tick across the bar where each run meets the next
+/// (`n` - 1 of them), and a conic one across its extent at each such turn; one that pads shows
+/// none.
+#[test]
+fn the_annotator_marks_where_the_runs_meet() {
+    use vectorcraft_color::GradientSpread;
+    let ticks = |kind: GradientKind, spread: GradientSpread| {
+        let (mut d, s) = graded(two());
+        let n = d.node_mut(s.objects[0]).unwrap();
+        let Paint::Gradient(mut g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
+        (g.gradient.kind, g.gradient.spread, g.gradient.repeats) = (kind, spread, 4);
+        let geom = g.geom.unwrap();
+        n.appearance.set_fill(Paint::Gradient(g));
+        let p = paint();
+        let o = GradientTool::default().overlays(&cx(&d, &s, &p));
+        let lines: Vec<(Point, Point)> =
+            o.iter().filter_map(|o| if let Overlay::Line { a, b, dashed: true, .. } = o { Some((*a, *b)) } else { None }).collect();
+        (lines, geom)
+    };
+    let (lines, geom) = ticks(GradientKind::Linear, GradientSpread::Repeat);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (k, (a, b)) in lines.iter().enumerate() {
+        let at = geom.start + (geom.end - geom.start) * ((k + 1) as f64 / 4.0);
+        assert!(a.midpoint(*b).distance(at) < 1e-9, "tick {k} at {at:?}: {a:?} {b:?}");
+    }
+    let (lines, geom) = ticks(GradientKind::Conic, GradientSpread::Reflect);
+    assert_eq!(lines.len(), 3);
+    let frame = geom.conic_frame();
+    let quarter = frame * Point::new(0.0, 1.0);
+    assert!(lines[0].0.midpoint(lines[0].1).distance(quarter) < 1e-9, "{lines:?} {quarter:?}");
+    assert!(ticks(GradientKind::Radial, GradientSpread::Pad).0.is_empty());
+}
+
+/// The annotator uses the selected frame's gradient rather than the character gradient, and
+/// switches back to the characters when the whole type object is selected.
+#[test]
+fn selected_type_paths_annotate_the_frame_paint() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, id) = doc_with_rect();
+    let mut frame = GradientPaint::new(Gradient::default());
+    let geom = GradientGeom { start: Point::new(110.0, 120.0), end: Point::new(180.0, 170.0), aspect: 1.0, focal: None };
+    frame.geom = Some(geom);
+    let character = GradientPaint::new(Gradient::new(GradientKind::Radial, two()));
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(character)), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(frame.clone())), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    let a = Annotator::of(&cx(&d, &selection, &paint)).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, frame.gradient);
+    selection.type_paths.clear();
+    assert_eq!(Annotator::of(&cx(&d, &selection, &paint)).unwrap().gradient.kind, GradientKind::Radial);
+}
+
+/// Freeform and linear annotators share the selected frame owner, with characters used only for whole text.
+#[test]
+fn type_path_review_freeform_annotator_reads_the_selected_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let (mut d, id) = doc_with_rect();
+    let freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    let mut text =
+        TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(freeform.clone())), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint =
+        Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.type_path_paint.as_mut().unwrap().set_fill(Paint::Gradient(Box::new(freeform)));
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.type_paths.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+}
+
+/// A type path in a compound shape keeps its own paint, so a click on its frame aims at the type.
+#[test]
+fn a_click_on_a_type_path_in_a_compound_shape_aims_at_the_type() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, _, owner, sibling) = compound_with_gradient_member();
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(220.0, 100.0, 320.0, 200.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+    d.node_mut(sibling).unwrap().kind = NodeKind::Text(Box::new(text));
+    let shape = d.node_mut(owner).unwrap();
+    let NodeKind::Compound { children, .. } = &shape.kind else { panic!("compound") };
+    shape.kind = NodeKind::Group { children: children.clone(), clip: false };
+    shape.extras_mut().compound_shape = true;
+    let mut s = Selection::default();
+    s.set_type_paths([sibling]);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    context.outline = true;
+    let at = Point::new(320.0, 170.0);
+    assert_eq!(selected_paint_at(&context, at).map(|n| n.id), Some(sibling));
+    assert_eq!(d.appearance_owner(d.node(sibling).unwrap()).id, owner);
+}
+
+/// Annotators share the engine fallback when a selected frame lacks the active stroke index.
+#[test]
+fn review6_frame_annotator_resolves_selection_wide_rows() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, StrokeLayer, TextKind, TextObject};
+    let (mut d, a) = doc_with_rect();
+    let b = d.alloc_id();
+    let make = |id, lower: bool| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let grad = |angle| {
+            let mut g = GradientPaint::new(Gradient::default());
+            g.angle = angle;
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::Gradient(Box::new(g)), 3.0))
+        };
+        let mut ap = Appearance::default();
+        if lower {
+            ap.items.push(grad(15.0));
+        }
+        ap.items.push(grad(70.0));
+        t.type_path_paint = Some(Box::new(ap));
+        Node::new(id, NodeKind::Text(Box::new(t)))
+    };
+    *d.node_mut(a).unwrap() = make(a, true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, make(b, false)).unwrap();
+    let mut selection = Selection::default();
+    selection.set_type_paths([a, b]);
+    let paint = paint();
+    let mut context = cx(&d, &selection, &paint);
+    context.fill_active = false;
+    context.appearance_item = Some(1);
+    // Row 1 is absent on B, so both tool and command use the top stroke.
+    assert_eq!(super::paint_item(&context), None);
+    context.appearance_item = Some(0);
+    assert_eq!(super::paint_item(&context), Some(0));
+    context.appearance_item = Some(99);
+    assert_eq!(super::paint_item(&context), None);
+}
+
+#[test]
+fn explicit_gradient_member_target_accepts_a_click_on_its_own_art() {
+    let (d, mut s, _, _) = compound_with_gradient_member();
+    let member = s.objects[0];
+    s.target = Some(member);
+    let p = paint();
+    let mut context = cx(&d, &s, &p);
+    // The member's own fill row is the active Appearance row.
+    context.appearance_item = d.node(member).unwrap().appearance.items.iter().position(|it| it.is_fill());
+    assert!(context.appearance_item.is_some());
+    assert_eq!(selected_paint_at(&context, Point::new(150.0, 150.0)).map(|n| n.id), Some(member));
+    assert!(selected_paint_at(&context, Point::new(270.0, 150.0)).is_none(), "a click on the sibling member is refused");
+}
+
+#[test]
+fn review_explicit_gradient_member_target_does_not_accept_its_sibling() {
+    let (d, mut s, owner, _) = compound_with_gradient_member();
+    let p = paint();
+    let sibling_at = Point::new(270.0, 150.0);
+    assert_eq!(selected_paint_at(&cx(&d, &s, &p), sibling_at).map(|n| n.id), Some(owner));
+    s.target = s.objects.first().copied();
+    assert!(selected_paint_at(&cx(&d, &s, &p), sibling_at).is_none());
 }

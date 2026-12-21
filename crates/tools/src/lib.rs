@@ -6,13 +6,17 @@
 //! and journal entry. One-shot `Exec` actions run immediately. This makes every gesture replayable
 //! by the control channel and MCP, and keeps tools testable without a UI.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 pub mod bbox;
+pub mod blendwidget;
 pub mod builder;
 pub mod catalog;
+pub mod circle;
 pub mod corners;
 pub mod cropimage;
+pub mod curvature_circle;
 pub mod cut;
 pub mod dimension;
 pub mod direct;
@@ -26,40 +30,56 @@ pub mod meshedit;
 pub mod mirror;
 pub mod nineslice;
 pub mod objects_on_path;
+pub mod option_check;
 pub mod params;
 pub mod pathtype;
 pub mod pen;
 pub mod pie;
 pub mod place;
 pub mod printtiling;
+pub mod quickpen;
 pub mod repeat_grid;
+pub mod repeat_radial;
+pub mod repeater;
 pub mod rulerguide;
 pub mod select;
+pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
 pub mod text;
+pub mod three_point_arc;
 pub mod touchtype;
+pub mod trace_split;
 pub mod typewidget;
+pub mod value_box;
 pub mod xform;
 
+use craft_geom::{BezPath, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId, Selection, Unit};
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
+pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, ScreenFrame, ToolContext};
+pub use context::{
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
+    nudge_step, ordinary_isolation,
+};
 pub use cursor::Cursor;
+pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
+pub use readout::Readout;
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +90,21 @@ pub enum Overlay {
     SelectionMarquee { rect: Rect, enclosed: bool, pointer: Point },
     /// A path preview (e.g. pen rubber band) in a colour (RGB).
     Path { path: BezPath, color: [u8; 3], width: f32, dashed: bool },
+    /// A hairline path preview that later calls return again, as the same shared `path`, for as long
+    /// as it does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a
+    /// long drag's line). The host can keep what it built to draw it while `path` is the same
+    /// allocation. With `dash`, it is dashed, from `dash` document units along the dash pattern: the
+    /// pieces of one line, each starting where the one before it ends, dash as the whole line does.
+    SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], dash: Option<f64> },
+    /// The area a round tip `width` screen points wide covers along the open polyline `path`: an opaque
+    /// line with round ends, so a piece that starts where another ends joins it without a gap. `path` is
+    /// shared from call to call as a [`Overlay::SharedPath`]'s is.
+    Band { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32 },
+    /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
+    /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
+    /// a new `revision` when they do. The host strokes them again only when `revision` or the view
+    /// changes.
+    Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An anchor square: filled = selected.
@@ -82,6 +117,10 @@ pub enum Overlay {
     Label { p: Point, text: String, color: [u8; 3] },
     /// Measurement pill near the cursor (grey box with white text).
     Measure { p: Point, text: String },
+    /// The on-canvas value box ([`value_box::ValueBox`]): the values of the shape being drawn along
+    /// the line from `from` to `to`. The UI shows it by the middle of the line, inside the circle
+    /// `room` (its center and radius) when it fits there, else beside `to`, clear of both points.
+    ValueBox { cells: Vec<value_box::ValueCell>, from: Point, to: Point, room: Option<(Point, f64)> },
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
@@ -91,6 +130,12 @@ pub enum Overlay {
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
     GridLine { a: Point, b: Point, color: [u8; 4] },
+    /// A short dotted guide on a gridline that a drawing or edit has reached.
+    GridSnapGuide { a: Point, b: Point, color: [u8; 3] },
+    /// Hover text for the disc of `radius` (document units) around `center`: while the pointer
+    /// rests there and nothing is being dragged, the UI shows `text`, an English UI string it
+    /// translates, as a tooltip. Nothing is drawn for it.
+    HoverText { center: Point, radius: f64, text: &'static str },
 }
 
 /// What an IME's "delete the text around the cursor" counts: UTF-8 bytes (winit's raw
@@ -101,28 +146,22 @@ pub enum SurroundingUnit {
     Chars,
 }
 
-/// The committed logical text around an IME cursor, or the documented reason it is unavailable.
-///
-/// This type stays free of any UI dependency: offsets are UTF-8 bytes into `text`, `cursor` is the
-/// primary selection end and `anchor` the other (so `cursor > anchor` is a reversed selection).
-/// `text` is already bounded to the caller's request and has the pre-edit removed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImeSurrounding {
-    Available { text: String, cursor: usize, anchor: usize },
-    Unavailable(&'static str),
-}
-
-impl Default for ImeSurrounding {
-    /// Report surrounding text as unavailable because no document is active.
-    fn default() -> Self {
-        Self::Unavailable("no document is active")
-    }
+/// What a click would act on ([`Tool::hover_object`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverTarget {
+    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    pub id: NodeId,
+    /// An arrow (document units) from the path to the side of it that new type along it takes; None
+    /// when the click sets no type along a path.
+    pub arrow: Option<BezPath>,
 }
 
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// Cmd/Ctrl was released during the current press.
+    fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
         vec![]
     }
@@ -135,6 +174,12 @@ pub trait Tool: Send {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
     }
+    /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
+    /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
+    /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
+    fn overlays_pending(&self) -> bool {
+        false
+    }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
         Cursor::Arrow
     }
@@ -142,13 +187,35 @@ pub trait Tool: Send {
     fn options(&self) -> Value {
         Value::Null
     }
+    /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
+    fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
+    /// option the tool doesn't have, a value of the wrong type or a number out of range
+    /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
+    /// without options takes none.
+    fn check_option(&self, key: &str, _value: &Value) -> Result<(), String> {
+        Err(option_check::unknown(key))
+    }
+    /// Whether [`Self::set_option`] takes all of `values`, set together in one call: by default
+    /// each one checked on its own with [`Self::check_option`].
+    fn check_options(&self, values: &serde_json::Map<String, Value>) -> Result<(), String> {
+        values.iter().try_for_each(|(k, v)| self.check_option(k, v))
+    }
     /// Is an interaction in progress (drag, open pen path)?
     fn busy(&self) -> bool {
         false
     }
+    /// Can releasing the held press edit the document?
+    fn edits_on_release(&self) -> bool {
+        true
+    }
     /// Is a drag moving, scaling or rotating the selection (the canvas then hides the bounding box,
-    /// so only the art is seen going with the pointer, except during a handle resize)?
+    /// so only the art is seen going with the pointer, except during a handle resize, and during a
+    /// move with General › Show Bounding Box While Moving and Drawing on)?
     fn transforming(&self) -> bool {
         false
     }
@@ -157,10 +224,31 @@ pub trait Tool: Send {
     fn resizing(&self) -> bool {
         false
     }
+    /// Is the transforming drag a move of the selection (an Alt-drag copy included)? With General ›
+    /// Show Bounding Box While Moving and Drawing on, the canvas then draws the bounding box where
+    /// the drag has moved the selection.
+    fn moving(&self) -> bool {
+        false
+    }
+    /// Is a drag drawing a new shape that the tool shows the bounding box of once drawn? With
+    /// General › Show Bounding Box While Moving and Drawing on, the canvas then draws the box around
+    /// the shape as it is drawn.
+    fn drawing_boxed(&self) -> bool {
+        false
+    }
     /// Does the tool take `key` now, ahead of the command shortcuts bound to it (the Gradient tool
     /// with a stop selected takes Delete and the arrows)?
     fn claims_key(&self, _cx: &ToolContext, _key: ToolKey) -> bool {
         false
+    }
+    /// [`Self::claims_key`] for a press with `mods` held. By default the modifiers do not matter;
+    /// a tool that takes a key only without modifiers leaves the modified presses to the shortcuts.
+    fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> bool {
+        self.claims_key(cx, key)
+    }
+    /// The on or off state of a toggle the tool can change with `key` now.
+    fn key_toggle_state(&self, _cx: &ToolContext, _key: ToolKey) -> Option<bool> {
+        None
     }
     /// Has the tool started something that Escape ends while no button is pressed (a path being
     /// drawn, the Blend tool's first pick)? That Escape ends nothing else, such as isolation mode or
@@ -168,25 +256,34 @@ pub trait Tool: Send {
     fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
         false
     }
+    /// The point a path the tool is drawing goes on from, and the direction the path arrives there
+    /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
+    /// beside it.
+    fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
     fn wants_text(&self) -> bool {
         false
     }
+    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
+    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    fn returns_to(&self) -> Option<&str> {
+        None
+    }
+    /// Typed text: for the tool's editor ([`Self::wants_text`]), or for its open value box
+    /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
     }
-    /// Would [`Tool::text_input`] insert `text` exactly as given? False when it filters control
-    /// characters, normalizes newlines, applies Typographer's Quotes or otherwise rewrites the
-    /// insertion. An IME commit the application rewrites is an application edit: its receipt must
-    /// be `Other`, never `InputMethod`.
-    fn text_input_is_verbatim(&self, _cx: &ToolContext, _text: &str) -> bool {
-        true
+    /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
+    /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
+    fn value_box_open(&self) -> bool {
+        false
     }
-    /// Does the tool's open typing session still match the document? False when an external edit
-    /// replaced the text under it: the next IME commit starts a fresh session, which is an
-    /// application-side reset, not an accepted IME insertion.
-    fn ime_session_matches_document(&self, _cx: &ToolContext) -> bool {
-        true
+    /// Would the open value box take a character of `text`?
+    fn value_box_takes(&self, _text: &str) -> bool {
+        false
     }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
@@ -209,13 +306,6 @@ pub trait Tool: Send {
     fn ime_target(&self, _cx: &ToolContext) -> Option<(u64, u64, u64)> {
         None
     }
-    /// The committed logical text around the IME cursor, with UTF-8 byte offsets (`cursor` is the
-    /// primary end, `anchor` the other): the source for an outgoing surrounding-text payload
-    /// (egui's E21b). Pre-edit text is excluded and the offsets are remapped into the remaining
-    /// text; at most `max_bytes` bytes are copied (a wider selection is explicitly unavailable).
-    fn ime_surrounding(&self, _cx: &ToolContext, _max_bytes: usize) -> ImeSurrounding {
-        ImeSurrounding::Unavailable("the active tool has no IME text context")
-    }
     /// Is uncommitted IME text being shown? Keys, shortcuts and Undo wait while it is.
     fn composing(&self) -> bool {
         false
@@ -236,12 +326,32 @@ pub trait Tool: Send {
     fn wants_rehover(&self) -> bool {
         false
     }
+    /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
+    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
+    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// acts on no object, or the tool does not name one.
+    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
+        None
+    }
+    /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
+    /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
+    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
+        false
+    }
+    /// What the Info panel shows for the tool as it is now: the drag in progress (a move of the
+    /// selection, a gradient vector, a handle the Pen pulls out, a Scale, Rotate, Reflect or Shear
+    /// tool drag), or the Paintbrush's brush. None for a tool with nothing of its own to show.
+    fn readout(&self, _cx: &ToolContext) -> Option<Readout> {
+        None
+    }
     /// Called when the user switches away (finish pending work).
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
     /// The tool, already active, is chosen again (its toolbar button, its shortcut, `tool.select`).
-    /// Most tools keep their state; the Blend tool finishes the blend it is adding to.
+    /// Most tools keep their state; the Blend tool finishes the blend it is adding to, and the Pen
+    /// ends the path it is drawing.
     fn chosen_again(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
@@ -254,6 +364,9 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
+    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
     /// Bloat) act on it. The host supplies the time, so tests and agents drive it exactly.
@@ -270,6 +383,12 @@ pub trait Tool: Send {
     /// one whose drag preview is costly (moving a large selection, Free Distort, the Width tool)
     /// doesn't redo it for each sample.
     fn wants_samples(&self) -> bool {
+        false
+    }
+    /// Does a stroke the tool draws now vary with an airbrush pen's finger wheel (a brush or tip
+    /// with Stylus Wheel variation)? A host that has to open a tablet interface of its own to read
+    /// the wheel opens it only while this is so.
+    fn reads_wheel(&self, _cx: &ToolContext) -> bool {
         false
     }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
@@ -314,14 +433,20 @@ pub trait Tool: Send {
 pub fn create(id: &str) -> Box<dyn Tool> {
     match id {
         "selection" => Box::new(select::SelectionTool::default()),
+        select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
+        connector::ID => Box::new(connector::ConnectorTool::default()),
         "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" => Box::new(text::TypeTool::new(id)),
         "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "lineSegment" => Box::new(shape::ShapeTool::new(id)),
+        circle::ID => Box::new(circle::CircleTool::default()),
+        curvature_circle::ID => Box::new(curvature_circle::CurvatureCircleTool::default()),
+        quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))
             .or_else(|| draw2::create(other))
@@ -334,6 +459,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| cropimage::create(other))
             .or_else(|| cut::create(other))
             .or_else(|| intertwine::create(other))
+            .or_else(|| repeater::create(other))
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
@@ -374,14 +500,48 @@ pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
 
     pub fn doc_with_rect() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
+        (d, id)
+    }
+
+    /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
+    /// box `r`; returns its id. Its file is never read.
+    pub fn add_linked_page(d: &mut Document, r: Rect, path: &str) -> NodeId {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(path) },
+            key: "linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: r.width(),
+            height: r.height(),
+            xf: craft_geom::Affine::translate((r.x0, r.y0)),
+            placement: Default::default(),
+        };
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        id
+    }
+
+    /// #8531: 21 polygons of 1000 sides at (40, 30)–(80, 70), 21,000 anchors (more than the
+    /// snap targets gather), drawn first, and over them a rectangle (200, 100)–(400, 300): the
+    /// document and the rectangle.
+    pub fn doc_with_rect_over_many_anchors() -> (Document, NodeId) {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        for i in 0..21 {
+            let id = d.alloc_id();
+            d.insert(Some(l), i, Node::path(id, shapes::polygon(Point::new(60.0, 50.0), 20.0, 1000, 0.0), Appearance::default_art())).unwrap();
+        }
+        let id = d.alloc_id();
+        d.insert(Some(l), 21, Node::path(id, shapes::rectangle(Rect::new(200.0, 100.0, 400.0, 300.0)), Appearance::default_art())).unwrap();
         (d, id)
     }
 
@@ -395,11 +555,34 @@ pub(crate) mod testutil {
             radii: [0.0; 4],
             kinds: Default::default(),
             radii_relative: false,
-            xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+            xf: craft_geom::Affine::translate((100.0, 100.0)),
         };
         let mut d = Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
         let mut n = Node::path(id, shape.to_path(), Appearance::default());
+        if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+            *slot = Some(Box::new(shape));
+        }
+        d.insert(Some(l), 0, n).unwrap();
+        (d, id)
+    }
+
+    /// A live three-sided polygon drawn about (200, 200) with radius 60, first vertex straight up:
+    /// its vertices are at (200, 140) and (200 ± 51.96, 230), so its bounding box's centre is
+    /// (200, 185), 15 pt above the point the polygon was drawn about.
+    pub fn doc_with_live_triangle() -> (Document, NodeId) {
+        use vectorcraft_doc::{LiveShape, NodeKind};
+        let shape = LiveShape::Polygon {
+            radius: 60.0,
+            sides: 3,
+            xf: craft_geom::Affine::translate((200.0, 200.0)),
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+        };
+        let mut d = Document::new(500.0, 500.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, shape.to_path(), Appearance::default_art());
         if let NodeKind::Path { live: slot, .. } = &mut n.kind {
             *slot = Some(Box::new(shape));
         }
@@ -423,6 +606,63 @@ pub(crate) mod testutil {
             Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
         d.insert(Some(l), 1, group).unwrap();
         (d, g, clip, art)
+    }
+
+    /// A document with the rectangle of [`doc_with_rect`] and a clip group whose clipping path,
+    /// (400, 400)–(500, 500), has a live effect that moves the region it clips to 100 pt right
+    /// (registered with [`vectorcraft_doc::hit::set_clip_region`]), over art at (420, 420)–(480, 480),
+    /// inside the clipping path's own shape and outside the moved region: the document, the clip
+    /// group and the art.
+    pub fn doc_with_moved_clip_region() -> (Document, NodeId, NodeId) {
+        fn moved(clip: &Node) -> Option<Option<(craft_geom::BezPath, craft_geom::FillRule)>> {
+            let mut moves = false;
+            clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
+            if !moves {
+                return vectorcraft_effects::reshaped_clip_outline(clip);
+            }
+            Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
+                bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
+                (bp, rule)
+            }))
+        }
+        vectorcraft_doc::hit::set_clip_region(moved);
+        let (mut d, _) = doc_with_rect();
+        let l = d.layers[0].id;
+        let (g, clip, art) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let mut path = Node::path(clip, shapes::rectangle(Rect::new(400.0, 400.0, 500.0, 500.0)), Default::default());
+        path.appearance.effects.push(vectorcraft_doc::Effect { id: "test.move".into(), params: serde_json::json!({}), visible: true });
+        let picture = Node::path(art, shapes::rectangle(Rect::new(420.0, 420.0, 480.0, 480.0)), Appearance::default_art());
+        let group =
+            Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
+        d.insert(Some(l), 1, group).unwrap();
+        (d, g, art)
+    }
+
+    /// A clip made from a wide outlined stroke, with a diagonal edge entirely inside its inner lobe.
+    pub fn doc_with_stroke_lobe_clip() -> (Document, Point, Point) {
+        use vectorcraft_effects::stroke::trim_key;
+
+        let (mut doc, group, art) = doc_with_moved_clip_region();
+        vectorcraft_doc::hit::set_live_art(|_, n| vectorcraft_doc::live::expand_live(n), trim_key);
+        let mask = doc.node(group).unwrap().children().unwrap()[0].id;
+        let center = Point::new(450.0, 450.0);
+        let mut arc = craft_geom::BezPath::new();
+        arc.move_to(center + (30.0, 0.0));
+        kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut clip = Node::path(mask, craft_geom::PathData::from_bezpath(&arc), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "path.outlineStroke".into(),
+            params: serde_json::json!({"width": 150}),
+            visible: true,
+        });
+        *doc.node_mut(mask).unwrap() = clip;
+        let (a, b) = (center + (8.0, -21.0), center + (24.0, -13.0));
+        let mut edge = craft_geom::BezPath::new();
+        edge.move_to(a);
+        edge.line_to(b);
+        let paint = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        *doc.node_mut(art).unwrap() = Node::path(art, craft_geom::PathData::from_bezpath(&edge), paint);
+        (doc, a, b)
     }
 
     /// A new layer of `d`, above the others, with the unpainted rectangle `mask` as its clipping
@@ -469,9 +709,9 @@ pub(crate) mod testutil {
         let l = d.layers[0].id;
         let id = d.alloc_id();
         let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Path type", Default::default());
-        let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
-            vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
         ]));
         t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.2, end: None };
         d.insert(Some(l), 1, Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(t)))).unwrap();
@@ -505,6 +745,26 @@ pub(crate) mod testutil {
         PaintDefaults::default()
     }
 
+    /// With the Selection tool, a widget pressed at `at` and dragged to `q`, then released at `r`, is
+    /// dragged to `r` before the drag ends: the release keeps what a drag to `r` shows. Switching
+    /// tools during the drag cancels it, and the release after it commits nothing.
+    pub fn check_widget_release_and_tool_switch(cx: &ToolContext, at: Point, q: Point, r: Point) {
+        let pressed = || {
+            let mut t = crate::select::SelectionTool::default();
+            t.pointer(cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            assert!(!t.pointer(cx, &PointerEvent::new(PointerKind::Drag, q.x, q.y)).is_empty(), "the drag to {q:?} changes the widget");
+            t
+        };
+        let mut want = pressed().pointer(cx, &PointerEvent::new(PointerKind::Drag, r.x, r.y));
+        assert!(!want.is_empty(), "the drag to {r:?} changes the widget");
+        want.push(Action::Commit);
+        assert_eq!(pressed().pointer(cx, &PointerEvent::new(PointerKind::Up, r.x, r.y)), want, "released at {r:?}");
+        let mut t = pressed();
+        assert_eq!(t.deactivate(cx), vec![Action::Cancel], "a tool switch cancels the drag");
+        assert!(!t.busy() && !t.transforming());
+        assert!(t.pointer(cx, &PointerEvent::new(PointerKind::Up, q.x, q.y)).is_empty(), "the release commits nothing");
+    }
+
     /// An 800 × 600 window on a view at 100% turned `deg` degrees clockwise (Rotate View): at 90°
     /// one pixel right on screen is one point up the page.
     pub fn turned_view(deg: f64) -> Option<ScreenFrame> {
@@ -517,6 +777,7 @@ pub(crate) mod testutil {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
             revision: (0, 0),
+            deferred_text_preview: false,
             selection: s,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
@@ -525,26 +786,34 @@ pub(crate) mod testutil {
             outline: false,
             smart_guides: true,
             guides: true,
+            guides_visible: true,
+            hide_templates: false,
             snap_to_grid: false,
+            force_snap_to_grid: true,
             show_bbox: true,
             snap_to_pixel: false,
+            pixel_snap: crate::PixelSnap::default(),
             snap_to_point: true,
             snap_tangent: true,
             snap_perpendicular: true,
             snap_to_glyph: false,
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
+            shape_widgets: true,
             fill_active: true,
             gradient_stop: None,
+            tool_paints: false,
             appearance_item: None,
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
             raster_sample: 1,
             preview_bounds: false,
+            scale_strokes: false,
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,
+            bare_numbers_are_points: true,
             stroke_unit: Unit::Points,
             paste_plain_text: false,
             typed_from_keyboard: false,
@@ -553,10 +822,14 @@ pub(crate) mod testutil {
             auto_add_delete: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
+            theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
+            unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
+            double_click_adds_anchor: false,
             select_behind: true,
+            behind_armed: false,
             highlight_anchors: true,
             snap_tolerance: 2.0,
             handles_multiple: true,
@@ -578,11 +851,33 @@ pub(crate) mod testutil {
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
             screen: None,
             plane_widget: Some(Default::default()),
+            plane_targets: distort::perspective::widget::PlaneTargets::ALL,
             precise_cursors: false,
             global_edit: &[],
+            interaction_doc: None,
         }
     }
+
+    /// Held for reading by tests that count the layouts the Type tool keeps, and for writing by
+    /// tests that change what layout reads (fonts, hyphenation exceptions): tests run in parallel,
+    /// and a count must not include a refresh another test caused.
+    static LAYOUT_INPUTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// Catalogs the installed fonts, then also holds back the font changes other tests make without
+    /// [`changing_layout_inputs`] (a system font loaded for a character no loaded font covers, a
+    /// rescan) until it is dropped.
+    pub fn steady_layout_inputs() -> (std::sync::RwLockReadGuard<'static, ()>, vectorcraft_text::test_fonts::SteadyFonts) {
+        let inputs = LAYOUT_INPUTS.read().unwrap_or_else(|e| e.into_inner());
+        (inputs, vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()))
+    }
+
+    pub fn changing_layout_inputs() -> std::sync::RwLockWriteGuard<'static, ()> {
+        LAYOUT_INPUTS.write().unwrap_or_else(|e| e.into_inner())
+    }
 }
+
+#[cfg(test)]
+mod widget_order_tests;
 
 #[cfg(test)]
 mod cursor_tests {
@@ -594,15 +889,23 @@ mod cursor_tests {
         create(id).cursor(&cx(d, &s, &paint), p, Mods::default())
     }
 
-    /// Each of these tools has a cursor of its own (borrowing the crosshair until it's drawn), and
-    /// Use Precise Cursors turns it into the crosshair.
+    /// Each of these tools has a cursor of its own, and Use Precise Cursors turns it into the crosshair.
     #[test]
     fn drawing_tools_show_their_own_cursor() {
-        let (d, _) = doc_with_rect();
+        let (d, rect) = doc_with_rect();
         let away = Point::new(400.0, 400.0);
+        // The Smooth tool shows its own cursor only with a selected path (Not Allowed without one).
+        let mut selected = Selection::default();
+        selected.set([rect]);
+        let paint = paint();
+        let cursor_of = |id: &str| match id {
+            "smooth" => create(id).cursor(&cx(&d, &selected, &paint), away, Mods::default()),
+            _ => cursor_at(id, &d, away),
+        };
         for (id, c) in [
             ("lasso", Cursor::Lasso),
             (addons::enclosing_lasso::ID, Cursor::Lasso),
+            (addons::polygonal_lasso::ID, Cursor::Lasso),
             ("magicWand", Cursor::MagicWand),
             ("paintbrush", Cursor::Paintbrush),
             ("blobBrush", Cursor::BlobBrush),
@@ -611,6 +914,7 @@ mod cursor_tests {
             ("pathEraser", Cursor::PathEraser),
             ("join", Cursor::Join),
             ("knife", Cursor::Knife),
+            (addons::trim::ID, Cursor::Knife),
             ("shaper", Cursor::Shaper),
             ("livePaintBucket", Cursor::LivePaintBucket),
             ("measure", Cursor::Measure),
@@ -625,23 +929,18 @@ mod cursor_tests {
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
         ] {
-            assert_eq!(cursor_at(id, &d, away), c, "{id}");
+            assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
-            // The Blob Brush's and the Eraser's dot is drawn: their tip outline goes round it.
-            let stand_in = match id {
-                "mesh" => Some(Cursor::PenAdd),
-                "blobBrush" | "eraser" => None,
-                _ => Some(Cursor::Crosshair),
-            };
-            assert_eq!(c.stand_in(), stand_in, "{id}");
         }
-        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star; its
-        // own cursor, for drawing and for a selected path under the pointer, borrows the crosshair.
+        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star.
         assert_eq!(cursor_at("pencil", &d, away), Cursor::PencilNew);
-        assert_eq!(Cursor::PencilNew.precise(), Cursor::Crosshair);
-        assert_eq!(Cursor::PencilNew.stand_in(), None);
+        // Its badged cursors too: Use Precise Cursors shows the plain crosshair.
+        for c in [Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue, Cursor::PaintbrushClose] {
+            assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
+        }
         assert_eq!(Cursor::Pencil.precise(), Cursor::Crosshair);
-        assert_eq!(Cursor::Pencil.stand_in(), Some(Cursor::Crosshair));
+        // The Objects on Path tool over a path it can attach to: a badged crosshair otherwise.
+        assert_eq!(Cursor::ObjectsOnPath.precise(), Cursor::Crosshair);
     }
 
     #[test]
@@ -652,7 +951,6 @@ mod cursor_tests {
             assert_eq!(cursor_at(id, &d, away), Cursor::TypeVertical, "{id}");
         }
         assert_eq!(cursor_at("type", &d, away), Cursor::Text);
-        assert_eq!(Cursor::TypeVertical.stand_in(), Some(Cursor::Text));
     }
 
     #[test]
@@ -660,7 +958,16 @@ mod cursor_tests {
         let (d, _) = doc_with_rect();
         assert_eq!(cursor_at("scissors", &d, Point::new(100.0, 150.0)), Cursor::Scissors, "over a segment");
         assert_eq!(cursor_at("scissors", &d, Point::new(400.0, 400.0)), Cursor::ScissorsNotAllowed, "away from paths");
-        assert_eq!(Cursor::ScissorsNotAllowed.stand_in(), Some(Cursor::NotAllowed));
+        // An open path cannot be cut at its end, so its end shows the not-allowed cursor.
+        let mut d = d;
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        ]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+        assert_eq!(cursor_at("scissors", &d, Point::new(300.0, 300.0)), Cursor::ScissorsNotAllowed, "an open path's end");
+        assert_eq!(cursor_at("scissors", &d, Point::new(350.0, 300.0)), Cursor::Scissors, "inside an open path");
         assert_eq!(Cursor::ScissorsNotAllowed.precise(), Cursor::ScissorsNotAllowed, "nothing to aim at");
     }
 }

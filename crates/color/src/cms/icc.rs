@@ -8,6 +8,7 @@ use moxcms::{
     ColorProfile, DataColorSpace, Layout, LocalizableString, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ProfileText,
     RenderingIntent, ToneReprCurve, TransformF32Executor, TransformOptions, Vector3d,
 };
+use sha2::{Digest, Sha256};
 
 use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
 
@@ -34,6 +35,28 @@ type Xf = Option<Arc<TransformF32Executor>>;
 /// generation only lets the cache drop what reloads left behind.
 type DirectKey = (u64, u64, usize, bool);
 
+/// The transforms of [`IccProfile::to_same_model_of`]: into ProPhoto RGB's primaries with linear
+/// tone curves, where black-point compensation is a linear remap, and from there into the
+/// destination.
+struct SameModel {
+    into: Arc<TransformF32Executor>,
+    out_of: Arc<TransformF32Executor>,
+    /// Black-point luminances in the linear space. Both are zero when BPC is disabled.
+    /// None means BPC was requested but a black point could not be measured.
+    black: Option<[f32; 2]>,
+}
+
+/// A carried profile disappearing changes named lookups even when only numeric tables survive.
+struct CatalogLifetime(bool);
+
+impl Drop for CatalogLifetime {
+    fn drop(&mut self) {
+        if self.0 {
+            super::installed_changed();
+        }
+    }
+}
+
 /// A parsed ICC profile plus lazily-built transforms to/from sRGB.
 pub struct IccProfile {
     pub name: String,
@@ -42,6 +65,12 @@ pub struct IccProfile {
     pub kind: ProfileKind,
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
+    identity: OnceLock<String>,
+    /// Whether the original file matches a generated CMYK profile byte for byte.
+    generated_cmyk: OnceLock<bool>,
+    /// The source black in linear ProPhoto, measured with each intent's transform.
+    source_black: [OnceLock<Option<f32>>; 4],
+    catalog_lifetime: CatalogLifetime,
     profile: ColorProfile,
     srgb: ColorProfile,
     to_srgb: [OnceLock<Xf>; 4],
@@ -49,6 +78,9 @@ pub struct IccProfile {
     /// Direct transforms into other RGB profiles ([`Self::to_rgb_of`]), by destination, intent
     /// and black-point compensation.
     direct: Mutex<Vec<(DirectKey, Option<Arc<Direct>>)>>,
+    /// Transforms into other profiles of the same model ([`Self::to_same_model_of`]), keyed as
+    /// [`Self::direct`] is.
+    same_model: Mutex<Vec<(DirectKey, Option<Arc<SameModel>>)>>,
 }
 
 /// A transform from one profile into an RGB profile without passing through sRGB: into the
@@ -80,6 +112,11 @@ fn text(t: &Option<ProfileText>) -> Option<String> {
 }
 
 impl IccProfile {
+    /// The identity of this immutable parsed profile, independent of its registry name.
+    pub(super) fn cache_id(&self) -> u64 {
+        self.id
+    }
+
     pub fn from_profile(name: Option<String>, profile: ColorProfile) -> Result<Self, CmsError> {
         let kind = match profile.color_space {
             DataColorSpace::Rgb => ProfileKind::Rgb,
@@ -94,11 +131,16 @@ impl IccProfile {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             source: Vec::new(),
+            identity: OnceLock::new(),
+            generated_cmyk: OnceLock::new(),
+            source_black: Default::default(),
+            catalog_lifetime: CatalogLifetime(false),
             profile,
             srgb: ColorProfile::new_srgb(),
             to_srgb: Default::default(),
             from_srgb: Default::default(),
             direct: Mutex::new(Vec::new()),
+            same_model: Mutex::new(Vec::new()),
         })
     }
 
@@ -116,9 +158,36 @@ impl IccProfile {
         Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
     }
 
+    pub(super) fn with_document_lifetime(mut self) -> Self {
+        self.catalog_lifetime.0 = true;
+        self
+    }
+
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
+    }
+
+    pub(super) fn identity(&self) -> &str {
+        self.identity.get_or_init(|| {
+            let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
+            match digest {
+                Ok(digest) => format!("icc:{digest:x}"),
+                Err(_) => format!("instance:{}", self.id),
+            }
+        })
+    }
+
+    /// The generated perceptual and saturation tables already map zero to press black.
+    fn has_generated_cmyk_tables(&self) -> bool {
+        *self.generated_cmyk.get_or_init(|| {
+            self.kind == ProfileKind::Cmyk
+                && !self.source.is_empty()
+                && text(&self.profile.description).is_some_and(|name| {
+                    super::BUILTIN_CMYK.contains(&name.as_str())
+                        && super::builtin_icc_bytes(&name).is_ok_and(|generated| generated.as_ref() == self.source.as_slice())
+                })
+        })
     }
 
     fn layout(&self) -> Layout {
@@ -172,6 +241,21 @@ impl IccProfile {
         Some(dst.map(|x| x.clamp(0.0, 1.0)))
     }
 
+    /// Device pixels `v` (RGB / CMYK / Gray, 0..1, the profile's channels a pixel, any number of
+    /// pixels) → sRGB in `dst` (three values a pixel), converted with `intent` in one pass of the
+    /// cached transform. `None` when `v` doesn't hold whole pixels, `dst` doesn't hold three values
+    /// for each, or no transform can be built.
+    pub fn to_srgb_pixels(&self, v: &[f32], dst: &mut [f32], intent: Intent) -> Option<()> {
+        let n = self.channels();
+        if !v.len().is_multiple_of(n) || dst.len() != v.len() / n * 3 {
+            return None;
+        }
+        let xf = self.to_xf(intent)?;
+        xf.transform(v, dst).ok()?;
+        dst.iter_mut().for_each(|x| *x = x.clamp(0.0, 1.0));
+        Some(())
+    }
+
     /// sRGB → device values.
     pub fn from_srgb(&self, rgb: [f32; 3], intent: Intent) -> Option<Vec<f32>> {
         let xf = self.inverse_xf(intent)?;
@@ -199,6 +283,34 @@ impl IccProfile {
         let mut out = [0.0f32; 3];
         to_dest.transform(&lin, &mut out).ok()?;
         Some(out.map(|x| x.clamp(0.0, 1.0)))
+    }
+
+    /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
+    pub(super) fn to_d50_lab(&self, v: &[f32], intent: Intent, bpc: bool) -> Option<(lab::Lab, bool)> {
+        if v.len() != self.channels() {
+            return None;
+        }
+        let prophoto = super::builtin_rgb_cache(super::PROPHOTO_RGB)?;
+        // Normalize the source before the press separator maps zero to printable black.
+        let xf = self.direct_xf(&prophoto, intent, false)?;
+        let mut linear = [0.0f32; 3];
+        xf.to_linear.transform(v, &mut linear).ok()?;
+        if !linear.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let p = &prophoto.profile;
+        let mut bpc_skipped = false;
+        if bpc && intent != Intent::AbsoluteColorimetric {
+            match self.source_black[intent_index(intent)].get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())) {
+                Some(black) => linear = remap_black(linear, *black, 0.0),
+                None => bpc_skipped = true,
+            }
+        }
+        let [r, g, b] = linear.map(f64::from);
+        let xyz = |component: fn(&moxcms::Xyzd) -> f64| {
+            (r * component(&p.red_colorant) + g * component(&p.green_colorant) + b * component(&p.blue_colorant)) as f32
+        };
+        Some((lab::xyz_to_lab([xyz(|c| c.x), xyz(|c| c.y), xyz(|c| c.z)]), bpc_skipped))
     }
 
     fn direct_xf(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Arc<Direct>> {
@@ -249,10 +361,148 @@ impl IccProfile {
         Some(Direct { to_linear, to_dest: Some(to_dest), black })
     }
 
+    /// Device values of this profile → device values of `dest`, a profile of the same model,
+    /// converted with `intent` through ProPhoto RGB rather than sRGB, so colours outside sRGB
+    /// keep their place. When requested and measurable, black-point compensation maps the source's
+    /// black onto the destination's black. Returns `None` for incompatible models or values, or
+    /// when the color transform fails.
+    pub fn to_same_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<Vec<f32>> {
+        if dest.kind != self.kind {
+            return None;
+        }
+        self.to_model_of(dest, v, intent, bpc).map(|(values, _)| values)
+    }
+
+    /// Device values of this profile separated into `dest` through the same wide-gamut
+    /// connection space used for same-model conversions, with compensation when measurable.
+    pub fn to_cmyk_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 4]> {
+        self.to_cmyk_of_with_status(dest, v, intent, bpc).map(|(inks, _)| inks)
+    }
+
+    pub(super) fn to_cmyk_of_with_status(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<([f32; 4], bool)> {
+        if dest.kind != ProfileKind::Cmyk {
+            return None;
+        }
+        let (values, bpc_skipped) = self.to_model_of(dest, v, intent, bpc)?;
+        Some((values.try_into().ok()?, bpc_skipped))
+    }
+
+    fn to_model_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<(Vec<f32>, bool)> {
+        if v.len() != self.channels() {
+            return None;
+        }
+        let bpc = bpc && intent != Intent::AbsoluteColorimetric;
+        let generation = profiles_generation();
+        let key = (dest.id, generation, intent_index(intent), bpc);
+        let t = {
+            let mut cache = self.same_model.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(k, _)| k.1 == generation);
+            match cache.iter().find(|(k, _)| *k == key) {
+                Some((_, t)) => t.clone(),
+                None => {
+                    let t = self.build_model_transform(dest, intent, bpc).map(Arc::new);
+                    cache.push((key, t.clone()));
+                    t
+                }
+            }
+        }?;
+        let mut lin = [0.0f32; 3];
+        t.into.transform(v, &mut lin).ok()?;
+        let [from, to] = t.black.unwrap_or_default();
+        let lin = remap_black(lin, from, to).map(|x| x.clamp(0.0, 1.0));
+        let mut out = vec![0.0f32; dest.channels()];
+        t.out_of.transform(&lin, &mut out).ok()?;
+        Some((out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect(), t.black.is_none()))
+    }
+
+    fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
+        let mut linear = rgb_space(super::PROPHOTO_RGB)?;
+        for trc in [&mut linear.red_trc, &mut linear.green_trc, &mut linear.blue_trc] {
+            *trc = Some(ToneReprCurve::Parametric(vec![1.0]));
+        }
+        linear.cicp = None;
+        let into = self.profile.create_transform_f32(self.layout(), &linear, Layout::Rgb, Self::opts(intent)).ok()?;
+        let out_of = linear.create_transform_f32(Layout::Rgb, &dest.profile, dest.layout(), Self::opts(intent)).ok()?;
+        let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
+        Some(SameModel { into, out_of, black })
+    }
+
+    fn model_black_points(&self, dest: &IccProfile, linear: &ColorProfile, into: &TransformF32Executor, intent: Intent) -> Option<[f32; 2]> {
+        let source_black = self.source_black_luminance(linear, into)?;
+        if self.kind != ProfileKind::Cmyk
+            && dest.kind == ProfileKind::Cmyk
+            && matches!(intent, Intent::Perceptual | Intent::Saturation)
+            && dest.has_generated_cmyk_tables()
+        {
+            // The generated table expects zero at the source endpoint. Keep the source normalization.
+            return Some([source_black, 0.0]);
+        }
+        let dest_black = dest.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
+        let back = dest.profile.create_transform_f32(dest.layout(), linear, Layout::Rgb, Self::opts(intent)).ok()?;
+        Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
+    }
+
+    fn source_black_luminance(&self, linear: &ColorProfile, into: &TransformF32Executor) -> Option<f32> {
+        let rel = Intent::RelativeColorimetric;
+        let source_black = self.from_srgb([0.0; 3], rel);
+        let zero = [0.0; 3];
+        let values = match source_black.as_deref() {
+            Some(values) => values,
+            // Forward-only RGB and gray profiles define device black at zero.
+            None if matches!(self.kind, ProfileKind::Rgb | ProfileKind::Gray) && self.inverse_xf(rel).is_none() => &zero[..self.channels()],
+            None => return None,
+        };
+        black_luminance(values, linear, into)
+    }
+
     /// Whether transforms can be built for this profile (checked at registration).
     pub fn usable(&self) -> bool {
         self.to_xf(Intent::RelativeColorimetric).is_some() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
     }
+
+    /// Whether it is an input, display, output or color space profile. Device link, abstract and
+    /// named color profiles are not.
+    pub fn device_or_color_space(&self) -> bool {
+        matches!(
+            self.profile.profile_class,
+            ProfileClass::InputDevice | ProfileClass::DisplayDevice | ProfileClass::OutputDevice | ProfileClass::ColorSpace
+        )
+    }
+
+    /// Whether the file carries a description, which names the profile when no name is given.
+    pub(super) fn described(&self) -> bool {
+        text(&self.profile.description).is_some()
+    }
+}
+
+fn black_luminance(values: &[f32], linear: &ColorProfile, xf: &TransformF32Executor) -> Option<f32> {
+    let mut lin = [0.0f32; 3];
+    xf.transform(values, &mut lin).ok()?;
+    let y = |c: &moxcms::Xyzd| c.y as f32;
+    let lum = lin[0] * y(&linear.red_colorant) + lin[1] * y(&linear.green_colorant) + lin[2] * y(&linear.blue_colorant);
+    lum.is_finite().then(|| lum.clamp(0.0, 0.5))
+}
+
+fn remap_black(linear: [f32; 3], from: f32, to: f32) -> [f32; 3] {
+    if from > 0.0 || to > 0.0 { linear.map(|x| to + (x - from) * (1.0 - to) / (1.0 - from)) } else { linear }
+}
+
+#[test]
+fn generic_cmyk_separates_when_a_cached_source_black_measurement_failed() {
+    use super::{Cms, ColorSettings, DISPLAY_P3, icc_bytes};
+
+    let source = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let intent = Intent::RelativeColorimetric;
+    let sample = [0.1, 0.75, 0.4];
+    let cms = Cms::default();
+    let uncompensated = Cms::new(&ColorSettings { bpc: false, ..ColorSettings::default() }).unwrap();
+    let expected = uncompensated.profile_to_cmyk(&source, &sample, intent).unwrap();
+
+    // Exercise the cached failure without relying on the transform library to emit nonfinite black.
+    source.source_black[intent_index(intent)].set(None).unwrap();
+    assert_eq!(cms.profile_to_cmyk_with_status(&source, &sample, intent), Some((expected, true)));
+    assert_eq!(uncompensated.profile_to_cmyk_with_status(&source, &sample, intent), Some((expected, false)));
+    assert!(!cms.profile_to_cmyk_with_status(&source, &sample, Intent::Saturation).unwrap().1);
 }
 
 /// The primaries and tone curves of built-in RGB space `name`.
@@ -339,10 +589,17 @@ fn text_tag(s: &str) -> Option<ProfileText> {
     Some(ProfileText::Localizable(vec![LocalizableString::new("en".into(), "US".into(), s.into())]))
 }
 
+/// The copyright text of profiles made here: they carry no copyright claim.
+pub(super) const NO_COPYRIGHT: &str = "No copyright, use freely";
+
 /// Profiles made here carry their name and no copyright claim.
-fn labelled(mut p: ColorProfile, name: &str) -> ColorProfile {
+fn labelled(p: ColorProfile, name: &str) -> ColorProfile {
+    with_copyright(p, name, NO_COPYRIGHT)
+}
+
+fn with_copyright(mut p: ColorProfile, name: &str, copyright: &str) -> ColorProfile {
     p.description = text_tag(name);
-    p.copyright = text_tag("No copyright, use freely");
+    p.copyright = text_tag(copyright);
     p
 }
 
@@ -353,11 +610,21 @@ const B2A_GRID: usize = 17;
 const GAMUT_GRID: usize = 9;
 
 /// A CMYK output profile sampled from a conversion: `to_lab` (CMYK → media-relative Lab) in a
-/// 9⁴ table, `from_lab` (Lab → CMYK, gamut-mapped) in a 17³ table, Lab PCS (ICC v4 encoding).
+/// 9⁴ table, and Lab → CMYK in 17³ tables, Lab PCS (ICC v4 encoding): `mapped` (gamut-mapped,
+/// with black-point compensation) for the perceptual and saturation intents, `colorimetric` (the
+/// colorimetric inverse of `to_lab`) for the colorimetric intents and the gamut tag.
 /// It carries every tag ICC.1 requires of an output profile: the tables for all three intents
 /// and the gamut tag (Windows rejects a CMYK profile without them, so Photos couldn't show a CMYK
-/// TIFF that embedded one, #2707).
-pub(super) fn cmyk_profile(name: &str, to_lab: impl Fn([f32; 4]) -> lab::Lab, from_lab: impl Fn(lab::Lab) -> [f32; 4]) -> ColorProfile {
+/// TIFF that embedded one, #2707). The media white point is `paper` (absolute XYZ, D50), which
+/// the ICC-absolute colorimetric intent reproduces; the copyright tag holds `copyright`.
+pub(super) fn cmyk_profile(
+    name: &str,
+    paper: [f32; 3],
+    copyright: &str,
+    to_lab: impl Fn([f32; 4]) -> lab::Lab,
+    mapped: impl Fn(lab::Lab) -> [f32; 4],
+    colorimetric: impl Fn(lab::Lab) -> [f32; 4],
+) -> ColorProfile {
     let unit = |i: usize, n: usize| i as f32 / (n - 1) as f32;
     let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
     let mut a2b = Vec::with_capacity(A2B_GRID.pow(4) * 3);
@@ -366,17 +633,21 @@ pub(super) fn cmyk_profile(name: &str, to_lab: impl Fn([f32; 4]) -> lab::Lab, fr
         let l = to_lab(cmyk);
         a2b.extend([l.l / 100.0, (l.a + 128.0) / 255.0, (l.b + 128.0) / 255.0].map(q));
     }
-    let mut b2a = Vec::with_capacity(B2A_GRID.pow(3) * 4);
-    for i in 0..B2A_GRID.pow(3) {
-        let [l, a, b] = [2, 1, 0].map(|d| unit(i / B2A_GRID.pow(d) % B2A_GRID, B2A_GRID));
-        b2a.extend(from_lab(lab::Lab::new(l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0)).map(q));
-    }
+    let b2a_of = |from_lab: &dyn Fn(lab::Lab) -> [f32; 4]| {
+        let mut b2a = Vec::with_capacity(B2A_GRID.pow(3) * 4);
+        for i in 0..B2A_GRID.pow(3) {
+            let [l, a, b] = [2, 1, 0].map(|d| unit(i / B2A_GRID.pow(d) % B2A_GRID, B2A_GRID));
+            b2a.extend(from_lab(lab::Lab::new(l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0)).map(q));
+        }
+        b2a
+    };
+    let (b2a_mapped, b2a) = (b2a_of(&mapped), b2a_of(&colorimetric));
     // Gamut: 0 where a colour separates and comes back within a ΔE of 3, else out of gamut.
     let mut gamut = Vec::with_capacity(GAMUT_GRID.pow(3));
     for i in 0..GAMUT_GRID.pow(3) {
         let [l, a, b] = [2, 1, 0].map(|d| unit(i / GAMUT_GRID.pow(d) % GAMUT_GRID, GAMUT_GRID));
         let want = lab::Lab::new(l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0);
-        gamut.push(if lab::delta_e2000(want, to_lab(from_lab(want))) <= 3.0 { 0 } else { u16::MAX });
+        gamut.push(if lab::delta_e2000(want, to_lab(colorimetric(want))) <= 3.0 { 0 } else { u16::MAX });
     }
     let identity = |n: usize| vec![ToneReprCurve::Parametric(vec![1.0]); n];
     let table = |inputs: usize, outputs: usize, grid: usize, clut: Vec<u16>| {
@@ -397,6 +668,7 @@ pub(super) fn cmyk_profile(name: &str, to_lab: impl Fn([f32; 4]) -> lab::Lab, fr
         })
     };
     let a2b = table(4, 3, A2B_GRID, a2b);
+    let b2a_mapped = table(3, 4, B2A_GRID, b2a_mapped);
     let b2a = table(3, 4, B2A_GRID, b2a);
     let gamut = table(3, 1, GAMUT_GRID, gamut);
     let mut p = ColorProfile::default();
@@ -405,15 +677,15 @@ pub(super) fn cmyk_profile(name: &str, to_lab: impl Fn([f32; 4]) -> lab::Lab, fr
     p.pcs = DataColorSpace::Lab;
     p.rendering_intent = RenderingIntent::RelativeColorimetric;
     p.white_point = moxcms::WHITE_POINT_D50.to_xyzd();
-    p.media_white_point = Some(p.white_point);
+    p.media_white_point = Some(moxcms::Xyzd::new(f64::from(paper[0]), f64::from(paper[1]), f64::from(paper[2])));
     p.lut_a_to_b_perceptual = Some(a2b.clone());
     p.lut_a_to_b_saturation = Some(a2b.clone());
     p.lut_a_to_b_colorimetric = Some(a2b);
-    p.lut_b_to_a_perceptual = Some(b2a.clone());
-    p.lut_b_to_a_saturation = Some(b2a.clone());
+    p.lut_b_to_a_perceptual = Some(b2a_mapped.clone());
+    p.lut_b_to_a_saturation = Some(b2a_mapped);
     p.lut_b_to_a_colorimetric = Some(b2a);
     p.gamut = Some(gamut);
-    labelled(p, name)
+    with_copyright(p, name, copyright)
 }
 
 /// The grey space of greyscale exports: sRGB's tone curve, D50 white.

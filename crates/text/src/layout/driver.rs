@@ -10,8 +10,25 @@ use super::{
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
 pub fn layout(db: &FontDb, t: &TextObject) -> TextLayout {
+    layout_with(db, t, &object_options(t, false))
+}
+
+/// Lay out preview glyphs with their foreground ink identity. Ordinary output uses [`layout`].
+pub fn layout_for_proof(db: &FontDb, t: &TextObject) -> TextLayout {
+    layout_with(db, t, &object_options(t, true))
+}
+
+/// Lay out a text object and return its ink bounds, including underline and strikethrough bars,
+/// in text space. Returns no ink bounds if nothing draws.
+pub fn layout_and_ink(db: &FontDb, t: &TextObject) -> (TextLayout, Option<Rect>) {
+    let MeasuredLayout { layout, ink } = layout_with_measurement(db, t, &object_options(t, false));
+    let ink = decorations(&layout, db, t).into_iter().fold(ink, |ink, (_, bar)| craft_geom::union_opt(ink, Some(bar.bounding_box())));
+    (layout, ink)
+}
+
+fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions {
     let a = &t.area;
-    let opts = LayoutOptions {
+    LayoutOptions {
         rows: a.rows,
         columns: a.columns,
         gutter: a.gutter,
@@ -22,9 +39,9 @@ pub fn layout(db: &FontDb, t: &TextObject) -> TextLayout {
         vertical_align: a.vertical_align,
         flow: a.flow,
         fit: a.fit,
+        color_glyph_ink_links,
         ..LayoutOptions::default()
-    };
-    layout_with(db, t, &opts)
+    }
 }
 
 /// Area type in a frame too short for its first line draws nothing (type that doesn't fit its frame
@@ -99,6 +116,8 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
 /// and scaling follow) → (run, bar in text space). Type on a path and vertical type have none yet.
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
+    #[cfg(any(test, feature = "test-fonts"))]
+    crate::test_fonts::count_decorations();
     let mut out = vec![];
     if layout.on_path || layout.vertical {
         return out;
@@ -151,7 +170,7 @@ pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usi
 /// flattened to within 1/1000 of their size, and images, color glyphs and inline graphics count by
 /// their boxes' corners. What an envelope maps type from ([`register_envelope_ink`]). `None` when
 /// nothing draws.
-pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(vectorcraft_geom::Homography, Affine)>) -> Option<Rect> {
+pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(craft_geom::Homography, Affine)>) -> Option<Rect> {
     let db = FontDb::global();
     let laid = layout(db, t);
     let bars = decorations(&laid, db, t).into_iter().map(|(_, bar)| bar);
@@ -191,13 +210,21 @@ pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(vectorcraft_g
 /// Make envelopes map type from [`envelope_ink`], measured again when the fonts or the hyphenation
 /// exceptions change (the first registration stays, see `vectorcraft_doc::live::set_type_ink`).
 pub fn register_envelope_ink() {
-    vectorcraft_doc::live::set_type_ink(envelope_ink, envelope_ink_inputs);
+    vectorcraft_doc::live::set_type_ink(envelope_ink, layout_inputs);
 }
 
-/// A number that changes whenever what [`envelope_ink`] reads besides the type changes: the
-/// installed fonts and the hyphenation exceptions.
-pub(crate) fn envelope_ink_inputs() -> u64 {
+/// A number that changes when the fonts ([`FontDb::generation`]) or the hyphenation exceptions
+/// (Preferences › Hyphenation › Exceptions) change. Caches of layouts made with the global font
+/// database, and of art made from them, key on it.
+pub fn layout_inputs() -> u64 {
     FontDb::global().generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+}
+
+/// [`layout_inputs`] without the composite fonts that guards on this thread lend
+/// ([`FontDb::lend_composite_fonts`]): the same on every thread. Caches shared between threads
+/// whose entries are drawn with their own documents' composite fonts key on it.
+pub fn shared_layout_inputs() -> u64 {
+    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
 }
 
 /// Most layout passes Shrink Text to Fit runs past the first (bisection plus the final pass).
@@ -207,17 +234,29 @@ const SHRINK_PASSES: usize = 11;
 /// fit, composer, OpenType features). Each run is set at the em size its font height reference
 /// gives it ([`FontDb::font_heights_resolved`]).
 pub fn layout_with(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> TextLayout {
+    layout_with_measurement(db, t, opts).layout
+}
+
+struct MeasuredLayout {
+    layout: TextLayout,
+    ink: Option<Rect>,
+}
+
+fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLayout {
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_layout();
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
     // em size a font height reference sets them at.
     let shown = t;
+    // Keep the verified faces alive throughout fitting and resolve their height references too.
+    let file = in_file_fonts(db, t);
+    let t = file.as_ref().map_or(t, |(text, _)| text);
     let resolved = db.font_heights_resolved(t);
     let t = &*resolved;
     let first = layout_once(db, t, opts);
     match (opts.fit.min_scale(), &t.kind) {
-        (Some(min), TextKind::Area { .. }) if first.overflow => shrink_to_fit(db, t, shown, opts, min).unwrap_or(first),
-        (_, TextKind::OnPath { .. }) if t.dynamic_text => fill_path(db, t, shown, opts, &first).unwrap_or(first),
+        (Some(min), TextKind::Area { .. }) if first.layout.overflow => shrink_to_fit(db, t, shown, opts, min).unwrap_or(first),
+        (_, TextKind::OnPath { .. }) if t.dynamic_text => fill_path(db, t, shown, opts, &first.layout).unwrap_or(first),
         _ => first,
     }
 }
@@ -246,7 +285,7 @@ const DYNAMIC_TENTHS: (f64, f64) = (1.0, 12_960.0);
 /// bisection. At most [`DYNAMIC_PASSES`] passes. `t` is laid out; the sizes are those of `shown`,
 /// `t` before its font height references were resolved. None (keep `first`) when the text takes no
 /// length, the span has none, or the text has no usable size.
-fn fill_path(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptions, first: &TextLayout) -> Option<TextLayout> {
+fn fill_path(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptions, first: &TextLayout) -> Option<MeasuredLayout> {
     let tenths = first_size_tenths(shown)?;
     let (min, max) = DYNAMIC_TENTHS;
     // The size in tenths that would fill the span, from a layout at `k` tenths.
@@ -256,22 +295,22 @@ fn fill_path(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptio
         (used.is_finite() && used > 1e-9 && room.is_finite() && room > 1e-9 && g.is_finite()).then(|| g.clamp(min, max))
     };
     let mut next = guess(tenths, first)?;
-    let at = |k: f64| -> TextLayout {
+    let at = |k: f64| -> MeasuredLayout {
         #[cfg(test)]
         FIT_PASSES.set(FIT_PASSES.get() + 1);
         let f = k / tenths;
         let mut l = layout_once(db, &scaled(t, f), opts);
-        l.fit_scale = f;
+        l.layout.fit_scale = f;
         l
     };
     // The largest size tried that fits, and the smallest that overflows, each with its layout.
-    let mut fits: Option<(f64, TextLayout)> = None;
-    let mut over: Option<(f64, TextLayout)> = None;
+    let mut fits: Option<(f64, MeasuredLayout)> = None;
+    let mut over: Option<(f64, MeasuredLayout)> = None;
     let mut step = 1.0;
     for _ in 0..DYNAMIC_PASSES {
         let l = at(next);
-        let guessed = guess(next, &l);
-        if l.overflow {
+        let guessed = guess(next, &l.layout);
+        if l.layout.overflow {
             if over.as_ref().is_none_or(|(o, _)| next < *o) {
                 over = Some((next, l));
             }
@@ -303,7 +342,7 @@ fn fill_path(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptio
 /// is a whole number of tenths of a point, the same every time). Down at `min` it lays out there,
 /// still overflowing. `t` is laid out; the sizes are those of `shown`, `t` before its font height
 /// references were resolved. None (keep the full-size layout) when the text has no usable size.
-fn shrink_to_fit(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptions, min: f64) -> Option<TextLayout> {
+fn shrink_to_fit(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutOptions, min: f64) -> Option<MeasuredLayout> {
     // Exact size edits after object scaling may store a local size below 0.1. Fit in the
     // same document points as the Character controls, independent of that representation.
     let points = shown.style_scale()?.points;
@@ -322,19 +361,19 @@ fn shrink_to_fit(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutO
     if hi < lo {
         hi = lo;
     }
-    let at = |k: f64| -> TextLayout {
+    let at = |k: f64| -> MeasuredLayout {
         let f = (k / tenths).clamp(min, 1.0);
         let mut l = layout_once(db, &scaled(t, f), opts);
-        l.fit_scale = f;
+        l.layout.fit_scale = f;
         l
     };
     let mut passes = 0;
-    let mut best: Option<TextLayout> = None;
+    let mut best = None;
     // `hi` itself may fit when the size isn't a whole number of tenths.
     if hi < tenths && hi > lo {
         let l = at(hi);
         passes += 1;
-        if !l.overflow {
+        if !l.layout.overflow {
             return Some(l);
         }
     }
@@ -343,7 +382,7 @@ fn shrink_to_fit(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutO
         let mid = (lo + (hi - lo) * 0.5).floor();
         let l = at(mid);
         passes += 1;
-        if l.overflow {
+        if l.layout.overflow {
             hi = mid;
         } else {
             lo = mid;
@@ -354,8 +393,8 @@ fn shrink_to_fit(db: &FontDb, t: &TextObject, shown: &TextObject, opts: &LayoutO
     Some(best.unwrap_or_else(|| at(lo)))
 }
 
-/// `t` with every run's size, explicit leading, baseline shift and tate-chu-yoko offsets scaled by `f`, inline art's own
-/// shift included (auto leading and the art's size follow the size; paragraph spacing stays).
+/// `t` with every run's size, explicit leading, baseline shift, tate-chu-yoko offsets and warichu Line Gap scaled by `f`,
+/// inline art's own shift included (auto leading and the art's size follow the size; paragraph spacing stays).
 /// Shrink Text to Fit lays `t` out as `scaled(t, f)`, where `f` is the layout's
 /// [`TextLayout::fit_scale`], so the result holds the styles the text is drawn in.
 pub fn scaled(t: &TextObject, f: f64) -> TextObject {
@@ -366,11 +405,30 @@ pub fn scaled(t: &TextObject, f: f64) -> TextObject {
         r.style.baseline_shift *= f;
         r.style.tcy_up_down *= f;
         r.style.tcy_left_right *= f;
+        r.style.warichu_gap *= f;
         if let Some(a) = &mut r.inline {
             a.baseline_shift *= f;
         }
     }
     s
+}
+
+/// `t` with the runs a font its file carried draws ([`FontDb::file_faces`]) set in that font;
+/// `None` when none is.
+fn in_file_fonts(db: &FontDb, t: &TextObject) -> Option<(TextObject, Vec<Option<std::sync::Arc<crate::FontFace>>>)> {
+    let faces = db.file_faces(t);
+    if faces.is_empty() {
+        return None;
+    }
+    let mut out = t.clone();
+    for (r, face) in out.runs.iter_mut().zip(&faces) {
+        let Some(face) = face else { continue };
+        r.style.file_font_id = Some(face.id());
+        r.style.font_style = face.style.clone();
+        r.style.font_version = None;
+        r.style.font_axes.clear();
+    }
+    Some((out, faces))
 }
 
 /// `t` in the styles its layout draws it in: [`scaled`] by the layout's
@@ -414,21 +472,32 @@ pub(crate) fn layout_faces_per_call(db: &FontDb, t: &TextObject) -> TextLayout {
     l
 }
 
-/// One layout pass, without fitting. Runs set in a composite font are laid out as the runs of one
-/// class each that [`FontDb::composite_split`] makes of them; the glyphs, ruby and inline
-/// graphics still name the runs of `t`.
-fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> TextLayout {
+/// One layout pass, without fitting. Warichu runs are set at their Warichu Settings Scale of
+/// their size ([`super::warichu::warichu_sizes`]). Runs set in a composite font are laid out as
+/// the runs of one class each that [`FontDb::composite_split`] makes of them; the glyphs, ruby and
+/// inline graphics still name the runs of `t`.
+fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLayout {
+    let sized = super::warichu::warichu_sizes(t);
+    let t = &*sized;
     let Some((split, from)) = db.composite_split(t) else { return layout_runs(db, t, opts, None) };
-    let mut l = layout_runs(db, &split, opts, Some(t));
+    let MeasuredLayout { layout: mut l, ink } = layout_runs(db, &split, opts, Some(t));
     let original = |run: &mut usize| *run = from.get(*run).copied().unwrap_or(*run);
     l.glyphs.iter_mut().chain(l.ruby.iter_mut()).for_each(|g| original(&mut g.run));
     l.inlines.iter_mut().for_each(|i| original(&mut i.run));
-    l
+    let mut run_ink: Vec<Option<Rect>> = vec![None; t.runs.len()];
+    for (mut run, bounds) in std::mem::take(&mut l.run_ink_bounds).into_iter().enumerate() {
+        original(&mut run);
+        if let (Some(ink), Some(bounds)) = (run_ink.get_mut(run), bounds) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    }
+    l.run_ink_bounds = run_ink;
+    MeasuredLayout { layout: l, ink }
 }
 
 /// [`layout_once`] for text set in no composite font: `t` itself, or with `set`, the pieces a
 /// composite font splits `set` into (ruby readings take their style from `set`'s runs).
-fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&TextObject>) -> TextLayout {
+fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&TextObject>) -> MeasuredLayout {
     let mut set_runs = Vec::new();
     let mut off = 0;
     for r in set.map(|s| s.runs.as_slice()).unwrap_or_default() {
@@ -492,7 +561,9 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         TextKind::Point => {
             let first = cx.style_at(0);
             let centre = cx.face_at(0).map_or(EM_CENTER, |f| f.ideographic_centre());
-            Affine::translate((-centre * first.size, 0.0)) * QUARTER_TURN
+            // A warichu first character keeps the size of its line ([`super::warichu::warichu_sizes`]).
+            let size = if super::warichu::stacked(first, true) { super::warichu::WariStyle::of(first).parent_size() } else { first.size };
+            Affine::translate((-centre * size, 0.0)) * QUARTER_TURN
         }
         _ => QUARTER_TURN,
     };
@@ -544,6 +615,6 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         cx.out.line_xf = line_xf;
     }
     keep_lone_ligature_carets(&mut cx.out.glyphs);
-    finish_bounds(&mut cx.out);
-    cx.out
+    let ink = finish_bounds(&mut cx.out, t.runs.len());
+    MeasuredLayout { layout: cx.out, ink }
 }

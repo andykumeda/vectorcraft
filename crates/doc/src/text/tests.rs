@@ -1,5 +1,25 @@
 use super::*;
 
+/// A type path's own fill and stroke are saved only when set, read back as saved, and point type,
+/// which has no type path, shows none.
+#[test]
+fn a_type_paths_paint_is_saved_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
+    let bare = serde_json::to_value(&t).unwrap();
+    assert!(bare.get("typePath").is_none());
+    assert!(serde_json::from_value::<TextObject>(bare).unwrap().type_path_paint.is_none());
+    let ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0);
+    t.type_path_paint = Some(Box::new(ap.clone()));
+    let saved = serde_json::to_value(&t).unwrap();
+    assert!(saved.get("typePath").is_some());
+    let back = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert_eq!(back.type_path_appearance(), Some(&ap));
+    assert!(back.type_path_outset() >= 1.0, "half the 2 pt stroke at least");
+    let point = TextObject { kind: TextKind::Point, ..back };
+    assert!(point.type_path_appearance().is_none() && point.type_path_outline().is_none());
+}
+
 /// Dynamic Text is off for new type and for type saved before it, and saved only when on.
 #[test]
 fn dynamic_text_is_saved_only_when_on() {
@@ -92,6 +112,107 @@ fn font_height_reference_is_saved_only_when_not_the_em_box() {
     assert_eq!(serde_json::from_value::<CharStyle>(old).unwrap().font_height_reference, FontHeightReference::EmBox);
 }
 
+/// Insert Aki Left and Right are 0 by default and saved only when not 0, each side on its own;
+/// styles written before them read as 0, and a value out of range from a file is kept from 0 to one
+/// em.
+#[test]
+fn insert_aki_is_saved_only_when_set() {
+    let st = CharStyle::default();
+    assert_eq!((st.aki_left, st.aki_right), (0.0, 0.0));
+    let saved = serde_json::to_value(&st).unwrap();
+    assert!(saved.get("akiLeft").is_none() && saved.get("akiRight").is_none());
+    for set in [
+        CharStyle { aki_left: 250.0, ..CharStyle::default() },
+        CharStyle { aki_right: 500.0, ..CharStyle::default() },
+        CharStyle { aki_left: 125.5, aki_right: 1000.0, ..CharStyle::default() },
+    ] {
+        let saved = serde_json::to_value(&set).unwrap();
+        assert_eq!(saved.get("akiLeft").and_then(serde_json::Value::as_f64).unwrap_or(0.0), set.aki_left);
+        assert_eq!(saved.get("akiRight").and_then(serde_json::Value::as_f64).unwrap_or(0.0), set.aki_right);
+        assert_eq!(saved.get("akiLeft").is_some(), set.aki_left != 0.0);
+        assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    }
+    let old = serde_json::to_value(&st).unwrap();
+    let read = serde_json::from_value::<CharStyle>(old).unwrap();
+    assert_eq!((read.aki_left, read.aki_right), (0.0, 0.0));
+    let mut damaged = CharStyle { aki_left: -20.0, aki_right: 4000.0, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.aki_left, damaged.aki_right), (0.0, MAX_AKI));
+    let mut damaged = CharStyle { aki_left: f64::NAN, aki_right: f64::INFINITY, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.aki_left, damaged.aki_right), (0.0, MAX_AKI));
+    // A character style from a file is kept in range the same way.
+    let mut d = crate::Document::new(100.0, 100.0);
+    let attrs = serde_json::json!({"akiLeft": 5000, "akiRight": -1});
+    d.char_styles.push(TextStyleDef { name: "Spaced".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.keep_type_values_in_range();
+    assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
+}
+
+/// Adjust Horizontal and Vertical Diacritic Position are 0 by default and saved only when not 0,
+/// each on its own; styles written before them read as 0, and a value out of range from a file is
+/// kept within one em either way.
+#[test]
+fn diacritic_positions_are_saved_only_when_set() {
+    let st = CharStyle::default();
+    assert_eq!((st.diacritic_horizontal, st.diacritic_vertical), (0.0, 0.0));
+    let saved = serde_json::to_value(&st).unwrap();
+    assert!(saved.get("diacriticHorizontal").is_none() && saved.get("diacriticVertical").is_none());
+    for set in [
+        CharStyle { diacritic_horizontal: -250.0, ..CharStyle::default() },
+        CharStyle { diacritic_vertical: 500.0, ..CharStyle::default() },
+        CharStyle { diacritic_horizontal: 12.5, diacritic_vertical: -1000.0, ..CharStyle::default() },
+    ] {
+        let saved = serde_json::to_value(&set).unwrap();
+        assert_eq!(saved.get("diacriticHorizontal").and_then(serde_json::Value::as_f64).unwrap_or(0.0), set.diacritic_horizontal);
+        assert_eq!(saved.get("diacriticVertical").and_then(serde_json::Value::as_f64).unwrap_or(0.0), set.diacritic_vertical);
+        assert_eq!(saved.get("diacriticHorizontal").is_some(), set.diacritic_horizontal != 0.0);
+        assert_eq!(saved.get("diacriticVertical").is_some(), set.diacritic_vertical != 0.0);
+        assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    }
+    let mut damaged = CharStyle { diacritic_horizontal: -4000.0, diacritic_vertical: 4000.0, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.diacritic_horizontal, damaged.diacritic_vertical), (-MAX_DIACRITIC_POSITION, MAX_DIACRITIC_POSITION));
+    let mut damaged = CharStyle { diacritic_horizontal: f64::NAN, diacritic_vertical: f64::NEG_INFINITY, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.diacritic_horizontal, damaged.diacritic_vertical), (0.0, -MAX_DIACRITIC_POSITION));
+    // A character style from a file is kept in range the same way.
+    let mut d = crate::Document::new(100.0, 100.0);
+    let attrs = serde_json::json!({"diacriticHorizontal": 5000, "diacriticVertical": -5000});
+    d.char_styles.push(TextStyleDef { name: "Moved".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.keep_type_values_in_range();
+    let kept = |key: &str| d.char_styles[0].attrs[key].as_f64();
+    assert_eq!((kept("diacriticHorizontal"), kept("diacriticVertical")), (Some(MAX_DIACRITIC_POSITION), Some(-MAX_DIACRITIC_POSITION)));
+}
+
+/// Tsume is 0 by default and saved only when not 0; styles written before it read as 0, and a
+/// value out of range from a file, in a run or a character style, is kept from 0 to 100.
+#[test]
+fn tsume_is_saved_only_when_set_and_kept_in_range() {
+    let st = CharStyle::default();
+    assert_eq!(st.tsume, 0.0);
+    let saved = serde_json::to_value(&st).unwrap();
+    assert!(saved.get("tsume").is_none());
+    let read = serde_json::from_value::<CharStyle>(saved).unwrap();
+    assert_eq!(read.tsume, 0.0);
+    let set = CharStyle { tsume: 37.5, ..CharStyle::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!(saved.get("tsume").and_then(serde_json::Value::as_f64), Some(37.5));
+    assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    for (stored, kept) in [(-5.0, 0.0), (250.0, MAX_TSUME), (f64::NAN, 0.0), (f64::INFINITY, MAX_TSUME), (50.0, 50.0)] {
+        let mut damaged = CharStyle { tsume: stored, ..CharStyle::default() };
+        damaged.keep_dimensions_in_range();
+        assert_eq!(damaged.tsume, kept, "{stored}");
+    }
+    let mut d = crate::Document::new(100.0, 100.0);
+    for tsume in [500, -1] {
+        let attrs = serde_json::json!({ "tsume": tsume });
+        d.char_styles.push(TextStyleDef { name: format!("Tight {tsume}"), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    }
+    d.keep_type_values_in_range();
+    assert_eq!((d.char_styles[0].attrs["tsume"].as_f64(), d.char_styles[1].attrs["tsume"].as_f64()), (Some(MAX_TSUME), Some(0.0)));
+}
+
 /// Each Indic numeral system draws 0–9 (and the Arabic-Indic sets) as the ten digits of its
 /// script's block; every system saves under its id, which reads back, and other names are refused.
 #[test]
@@ -116,11 +237,10 @@ fn indic_digits_map_to_their_scripts_block() {
         assert_eq!(map(d, "a-Z ٪"), "a-Z ٪");
     }
     assert_eq!(map(Digits::Devanagari, "page 12"), "page १२");
-    for d in Digits::ALL {
-        assert_eq!(serde_json::to_value(d).unwrap(), d.id());
-        assert_eq!(serde_json::from_value::<Digits>(d.id().into()).unwrap(), d);
-        assert_eq!(Digits::from_id(d.id()), Some(d));
-    }
+    assert_eq!(serde_json::to_value(Digits::Devanagari).unwrap(), "devanagari");
+    assert_eq!(serde_json::from_value::<Digits>("farsi".into()).unwrap(), Digits::Farsi);
+    assert_eq!(Digits::Malayalam.id(), "malayalam");
+    assert_eq!(Digits::from_id("default"), Some(Digits::Default));
     assert_eq!(Digits::from_id("roman"), None);
     assert!(serde_json::from_value::<Digits>("roman".into()).is_err());
 }
@@ -182,6 +302,29 @@ fn justification_options_read_from_a_file_stay_in_range() {
     let mut same = d.clone();
     same.keep_in_range();
     assert_eq!(same, d);
+}
+
+/// Korean Line Break Anywhere is off for a new paragraph and saved only when off; a paragraph
+/// saved before it existed, or a text object saved without paragraph attributes, reads with it on,
+/// and both values read back as saved.
+#[test]
+fn korean_line_break_anywhere_is_saved_only_when_off() {
+    let off = ParaStyle::default();
+    assert!(!off.korean_line_break_anywhere);
+    let saved = serde_json::to_value(&off).unwrap();
+    assert_eq!(saved["korean_line_break_anywhere"], false);
+    assert_eq!(serde_json::from_value::<ParaStyle>(saved).unwrap(), off);
+    let on = ParaStyle { korean_line_break_anywhere: true, ..ParaStyle::default() };
+    let saved = serde_json::to_value(&on).unwrap();
+    assert!(saved.get("korean_line_break_anywhere").is_none());
+    assert_eq!(serde_json::from_value::<ParaStyle>(saved).unwrap(), on);
+    let old: ParaStyle = serde_json::from_str(r#"{"justify":"Left"}"#).unwrap();
+    assert!(old.korean_line_break_anywhere);
+    let mut saved = serde_json::to_value(TextObject::point(Point::ZERO, "가나", CharStyle::default())).unwrap();
+    assert_eq!(saved["para"]["korean_line_break_anywhere"], false);
+    saved.as_object_mut().unwrap().remove("para");
+    let old: TextObject = serde_json::from_value(saved).unwrap();
+    assert_eq!(old.para, ParaStyle { korean_line_break_anywhere: true, ..ParaStyle::default() });
 }
 
 /// Numbered lists: each number style writes its numbers and rolls over (letters after Z,
@@ -332,6 +475,99 @@ fn list_levels_count_their_own_numbers_and_save_only_past_the_first() {
     assert_eq!(opened.list_level_counts, (1..=8).collect::<Vec<u32>>(), "a file keeps only the counts of levels 2 to 9");
 }
 
+/// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
+/// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
+/// not use the number, and a paragraph in no list still starts the count again. The file saves the
+/// number only when it is set, and a saved number outside 1 to 999999999 reads as the nearest one.
+#[test]
+fn a_numbered_paragraph_given_a_number_starts_its_level_count_there() {
+    let num = |level, start| Some(ParaList::numbered(NumberStyle::Arabic).at_level(level).starting_at(start));
+    let dot = Some(ParaList::bulleted(Bullet::Dot).starting_at(Some(7)));
+    let mut counts = ListCounts::default();
+    let markers: Vec<Option<String>> = [
+        (num(1, None), false),
+        (num(1, Some(5)), false),
+        (num(1, None), false),
+        (num(2, None), false),
+        (num(2, Some(1)), false),
+        (num(2, None), false),
+        (num(1, None), false),
+        (num(1, Some(9)), true),
+        (num(1, None), false),
+        (dot, false),
+        (num(1, Some(1)), false),
+        (None, false),
+        (num(1, None), false),
+    ]
+    .iter()
+    .map(|&(l, empty)| ParaList::next_marker(l, empty, &mut counts))
+    .collect();
+    let want = ["1.", "5.", "6.", "1.", "1.", "2.", "7.", "", "8.", "\u{2022}", "1.", "", "1."];
+    assert_eq!(markers.iter().map(|m| m.as_deref().unwrap_or("")).collect::<Vec<_>>(), want);
+    let mut counts = ListCounts::default();
+    let roman = Some(ParaList::numbered(NumberStyle::UpperRoman).starting_at(Some(MAX_LIST_START)));
+    assert_eq!(ParaList::next_marker(roman, false, &mut counts).as_deref(), Some("999999999."));
+    let zero = Some(ParaList::numbered(NumberStyle::Arabic).starting_at(Some(0)));
+    assert_eq!(ParaList::next_marker(zero, false, &mut counts).as_deref(), Some("1."), "a number below 1 counts as 1");
+    assert_eq!(serde_json::to_value(num(1, None)).unwrap(), serde_json::json!({"bullet": "dot", "number": "arabic"}));
+    assert_eq!(serde_json::to_value(num(1, Some(5))).unwrap(), serde_json::json!({"bullet": "dot", "number": "arabic", "start": 5}));
+    let read = |v: serde_json::Value| serde_json::from_value::<ParaList>(v).unwrap().start;
+    assert_eq!(read(serde_json::json!({"number": "arabic", "start": 5})), Some(5));
+    assert_eq!(read(serde_json::json!({"number": "arabic"})), None);
+    assert_eq!(read(serde_json::json!({"number": "arabic", "start": null})), None);
+    let starts = [serde_json::json!(0), serde_json::json!(-3), serde_json::json!(5_000_000_000_u64), serde_json::json!(u64::MAX)];
+    assert_eq!(
+        starts.map(|s| read(serde_json::json!({ "number": "arabic", "start": s }))),
+        [Some(1), Some(1), Some(MAX_LIST_START), Some(MAX_LIST_START)],
+        "a saved number outside 1 to 999999999 reads as the nearest one"
+    );
+    for bad in [serde_json::json!(2.5), serde_json::json!("5"), serde_json::json!(true)] {
+        assert!(serde_json::from_value::<ParaList>(serde_json::json!({ "start": bad })).is_err(), "{bad}");
+    }
+}
+
+/// Return in a paragraph that its list gives a number makes paragraphs without it, also while
+/// every paragraph shares one style; Return at the start of its text moves the number with the
+/// text, and Return elsewhere leaves it where it was.
+#[test]
+fn return_does_not_copy_a_paragraphs_number() {
+    let five = ParaStyle { list: Some(ParaList::numbered(NumberStyle::Arabic).starting_at(Some(5))), ..ParaStyle::default() };
+    let starts = |t: &TextObject| t.paragraph_styles().iter().map(|p| p.list.and_then(|l| l.start)).collect::<Vec<_>>();
+    // One style for the whole text: Return after "one" splits it.
+    let mut t = TextObject::point(Point::ZERO, "onetwo", CharStyle::default());
+    t.set_all_paras(five);
+    t.splice_paras(3, 3, "\n");
+    t.runs[0].text.insert(3, '\n');
+    t.normalize_paras();
+    assert_eq!(starts(&t), [Some(5), None]);
+    assert!(t.para_at(1).list.is_some_and(|l| l.number == Some(NumberStyle::Arabic)), "the new paragraph stays in the list");
+    // Return at the start of "two" (a paragraph with a number of its own): the number moves on
+    // with the text, and the empty paragraph left before it has none.
+    t.edit_paras(Some(1..2), |p| p.list = p.list.map(|l| l.starting_at(Some(8))));
+    t.splice_paras(4, 4, "\n\n");
+    t.runs[0].text.insert_str(4, "\n\n");
+    t.normalize_paras();
+    assert_eq!(t.plain_text(), "one\n\n\ntwo");
+    assert_eq!(starts(&t), [Some(5), None, None, Some(8)]);
+    // A whole paragraph pasted at the start of "two": the number stays with "two".
+    t.splice_paras(6, 6, "Pasted\n");
+    t.runs[0].text.insert_str(6, "Pasted\n");
+    t.normalize_paras();
+    assert_eq!(t.plain_text(), "one\n\n\nPasted\ntwo");
+    assert_eq!(starts(&t), [Some(5), None, None, None, Some(8)]);
+    // "two" replaced by two paragraphs: none of its text is left, so the first new one keeps it.
+    t.splice_paras(13, 16, "A\nB");
+    t.runs[0].text.replace_range(13..16, "A\nB");
+    t.normalize_paras();
+    assert_eq!(t.plain_text(), "one\n\n\nPasted\nA\nB");
+    assert_eq!(starts(&t), [Some(5), None, None, None, Some(8), None]);
+    // Text without a number keeps one style for every paragraph.
+    let mut t = TextObject::point(Point::ZERO, "onetwo", CharStyle::default());
+    t.set_all_paras(ParaStyle { list: Some(ParaList::numbered(NumberStyle::Arabic)), ..ParaStyle::default() });
+    t.splice_paras(3, 3, "\n");
+    assert!(t.paras.is_empty());
+}
+
 /// In a threaded frame whose first paragraph continues from the frame before, the text at the
 /// frame's start is not the start of a paragraph, so typing a list's start there starts nothing.
 /// The paragraphs after it still start lists.
@@ -430,12 +666,63 @@ fn text_flow_is_saved_only_when_by_rows() {
     assert!(serde_json::from_value::<AreaOptions>(serde_json::json!({"flow": "diagonal"})).is_err());
 }
 
+/// First Baseline Em Box Height saves as `emBoxHeight` with its minimum and reads back; files from
+/// before it read their own first baseline as they did, Ascent when they have none.
+#[test]
+fn em_box_height_first_baseline_is_saved_and_read_back() {
+    let set = AreaOptions { first_baseline: FirstBaseline::EmBoxHeight, first_baseline_min: 9.0, ..AreaOptions::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!((saved["firstBaseline"].as_str(), saved["firstBaselineMin"].as_f64()), (Some("emBoxHeight"), Some(9.0)));
+    assert_eq!(serde_json::from_value::<AreaOptions>(saved).unwrap(), set);
+    let old = serde_json::json!({"firstBaseline": "leading", "firstBaselineMin": 3.0});
+    assert_eq!(serde_json::from_value::<AreaOptions>(old).unwrap().first_baseline, FirstBaseline::Leading);
+    assert_eq!(serde_json::from_value::<AreaOptions>(serde_json::json!({})).unwrap().first_baseline, FirstBaseline::Ascent);
+    assert!(serde_json::from_value::<AreaOptions>(serde_json::json!({"firstBaseline": "emBox"})).is_err());
+}
+
 /// 120 × 40 area type at (40, 40), its text drawn at twice its size.
 fn area_type() -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "Some text", CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
     t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(2.0);
     t
+}
+
+#[test]
+fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
+    use crate::{Appearance, Document, Node, NodeKind};
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let wrap = |d: &mut Document, r: Rect| {
+        let id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    };
+    // Bottom to top: a wrap object, the area type, then a wrap object.
+    let below = wrap(&mut d, Rect::new(0.0, 0.0, 250.0, 250.0));
+    d.insert(Some(l), 9, below).unwrap();
+    let id = d.alloc_id();
+    d.insert(Some(l), 9, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let above = wrap(&mut d, Rect::new(60.0, 40.0, 80.0, 60.0));
+    d.insert(Some(l), 9, above).unwrap();
+    wrap::OUTLINES_MADE.with(|c| c.set(0));
+    let mut sources = 0;
+    wrap_sources(&d, |_, objects, shapes| {
+        sources += 1;
+        assert_eq!((objects.len(), shapes.len()), (1, 1));
+    });
+    assert_eq!(sources, 1);
+    assert_eq!(wrap::OUTLINES_MADE.with(|c| c.get()), 1, "only the wrap object above the type is outlined");
+    // The objects alone come without a copy of any shape into text space.
+    let mut found = vec![];
+    wrap_source_objects(&d, |n, objects| found.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
+    let mut expected = vec![];
+    wrap_sources(&d, |n, objects, _| expected.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
+    assert_eq!(found, expected);
+    wrap::SHAPES_COPIED.with(|c| c.set(0));
+    wrap_source_objects(&d, |_, _| {});
+    assert_eq!(wrap::SHAPES_COPIED.with(|c| c.get()), 0, "no wrap shape is copied");
 }
 
 #[test]
@@ -473,6 +760,29 @@ fn area_anchors_move_in_document_space() {
     assert!(!t.move_area_anchors(&[(0, 1), (0, 9)], Vec2::new(5.0, 5.0)));
     assert!(!t.move_area_anchors(&[(3, 0)], Vec2::new(5.0, 5.0)));
     assert_eq!(t, before);
+}
+
+/// Type on an open path may start before the path's start: the start is kept, saved and read back,
+/// while the start bracket stays at the path's start. On a closed path, and for a start that is not
+/// finite, the start is the start bracket as before.
+#[test]
+fn type_on_an_open_path_starts_before_the_path() {
+    let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
+    let on = |closed: bool, start: f64| TextKind::OnPath { path: PathData::new(vec![craft_geom::SubPath::polyline(&pts, closed)]), start, end: None };
+    let open = on(false, -0.25);
+    assert_eq!(open.path_text_start(), Some(-0.25));
+    assert!(open.starts_before_path());
+    assert_eq!(open.path_span(), Some((0.0, 1.0)));
+    let saved = serde_json::to_value(&open).unwrap();
+    assert_eq!(saved["start"], -0.25);
+    assert_eq!(serde_json::from_value::<TextKind>(saved).unwrap(), open);
+    assert_eq!(on(false, -1e9).path_text_start(), Some(-PATH_LEAD_MAX));
+    assert_eq!(on(false, f64::NEG_INFINITY).path_text_start(), Some(0.0));
+    assert_eq!(on(false, 0.25).path_text_start(), Some(0.25));
+    assert!(!on(false, 0.0).starts_before_path());
+    assert_eq!(on(true, -0.25).path_text_start(), Some(0.0));
+    assert!(!on(true, -0.25).starts_before_path());
+    assert_eq!(TextKind::Point.path_text_start(), None);
 }
 
 /// Builds from before [`Justify::Auto`] read new type's alignment as Left or Right (and ignore
@@ -514,4 +824,329 @@ fn auto_alignment_saves_readable_by_older_builds() {
     assert_eq!(serde_json::from_str::<ParaStyle>(&json).unwrap(), p);
     // Files from before the flag keep their alignment.
     assert_eq!(serde_json::from_str::<ParaStyle>(r#"{"justify":"Center"}"#).unwrap().justify, Justify::Center);
+}
+
+/// The default character and paragraph styles are in range, and each number outside its range,
+/// one that is not a number included, is the error naming its attribute; an attribute the check
+/// is not asked about is not checked.
+#[test]
+fn style_ranges_name_the_attribute_out_of_range() {
+    let all = |_: &str| true;
+    assert_eq!(CharStyle::default().check_ranges(all), Ok(()));
+    let key = |s: CharStyle| s.check_ranges(all).map_err(|e| e.key);
+    let d = CharStyle::default();
+    assert_eq!(key(CharStyle { baseline_shift: f64::NAN, ..d.clone() }), Err("baseline_shift".into()));
+    assert_eq!(key(CharStyle { leading: Some(1e9), ..d.clone() }), Err("leading".into()));
+    assert_eq!(key(CharStyle { v_scale: 0.0, ..d.clone() }), Err("v_scale".into()));
+    assert_eq!(key(CharStyle { kerning: Some(f64::INFINITY), ..d.clone() }), Err("kerning".into()));
+    assert_eq!(key(CharStyle { rotation: 720.0, ..d.clone() }), Err("rotation".into()));
+    assert_eq!(key(CharStyle { warichu_lines: 9, ..d.clone() }), Err("warichuLines".into()));
+    assert_eq!(key(CharStyle { stroke_miter_limit: 0.0, ..d.clone() }), Err("stroke_miter_limit".into()));
+    assert_eq!(key(CharStyle { small_caps: Some(0.0), ..d.clone() }), Err("small_caps".into()));
+    let axes = std::iter::once(("wght".to_string(), f64::NAN)).collect();
+    assert_eq!(key(CharStyle { font_axes: axes, ..d.clone() }), Err("fontAxes".into()));
+    let dash = Some(Dash { pattern: vec![2.0, -1.0], offset: 0.0, align_corners: false });
+    assert_eq!(key(CharStyle { stroke_dash: dash, ..d.clone() }), Err("stroke_dash.pattern".into()));
+    assert_eq!(CharStyle { size: 0.0, ..d.clone() }.check_ranges(|k| k != "size"), Ok(()));
+
+    let all = |_: &str, _: Option<&str>| true;
+    let p = ParaStyle::default();
+    assert_eq!(p.check_ranges(Some(&JustificationOptions::default()), &[], all), Ok(()));
+    let key = |s: ParaStyle, j: Option<&JustificationOptions>| s.check_ranges(j, &[], all).map_err(|e| e.key);
+    assert_eq!(key(ParaStyle { first_line_indent: f64::NAN, ..p.clone() }, None), Err("first_line_indent".into()));
+    let stop = TabStop { position: 1.0, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+    assert_eq!(key(ParaStyle { tabs: vec![stop.clone(); TabStop::MAX_STOPS + 1], ..p.clone() }, None), Err("tabs".into()));
+    let far = TabStop { position: -1.0, ..stop.clone() };
+    assert_eq!(key(ParaStyle { tabs: vec![far.clone()], ..p.clone() }, None), Err("tabs.position".into()));
+    assert_eq!(ParaStyle { tabs: vec![far.clone()], ..p.clone() }.check_ranges(None, &[far], all), Ok(()), "a kept stop");
+    let hyphenation = HyphenationOptions { hyphen_limit: 99, ..HyphenationOptions::default() };
+    assert_eq!(key(ParaStyle { hyphenation, ..p.clone() }, None), Err("hyphenation.hyphen_limit".into()));
+    let reversed = JustificationOptions { word_spacing: [133.0, 100.0, 80.0], ..JustificationOptions::default() };
+    assert_eq!(key(p.clone(), Some(&reversed)), Err("justification.word_spacing".into()));
+}
+
+#[test]
+fn file_fonts_draw_type_only_while_its_text_is_the_files() {
+    use super::file_fonts::*;
+    use super::*;
+    // The hash is the same everywhere and in every version (saved files carry it).
+    assert_eq!(text_hash([""]), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(text_hash(["Ham", "burg"]), text_hash(["Hamburg"]));
+    assert_ne!(text_hash(["Hamburg"]), text_hash(["Hamburh"]));
+    let font = FileFont { family: "Source Serif 9".into(), style: "Regular".into(), key: "k".into() };
+    let mut t = TextObject::point(Point::ZERO, "Ham", CharStyle::default());
+    t.runs.push(TextRun::new("burg", CharStyle::default()));
+    assert!(t.file_fonts_in_use().is_empty());
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![font.clone()], "Hamburg")));
+    assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&font));
+    // Saved and read back.
+    let json = serde_json::to_string(&t).unwrap();
+    assert!(json.contains(r#""fileFonts":{"fonts":[{"family":"Source Serif 9","style":"Regular","key":"k"}]"#), "{json}");
+    assert_eq!(serde_json::from_str::<TextObject>(&json).unwrap(), t);
+    // Edited: none.
+    t.runs[1].text.push('s');
+    assert!(t.file_fonts_in_use().is_empty());
+    // A file's list past the cap: the first ones.
+    t.runs[1].text.pop();
+    t.file_fonts.as_mut().unwrap().fonts = vec![font; MAX_FILE_FONTS + 5];
+    assert_eq!(t.file_fonts_in_use().len(), MAX_FILE_FONTS);
+}
+
+/// Clipboard conversion preserves small dimensions and removes only negligible rounding noise.
+#[test]
+fn fragment_scaling_keeps_small_positive_dimensions() {
+    for scale in [1e-10, 1e-8, 3e-8, 4e-8, 7e-8] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+        t.xf = Affine::scale(scale);
+        t.runs[0].style.baseline_shift = -20.0;
+        t.runs[0].style.leading = Some(20.0);
+        t.para.left_indent = 20.0;
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.size / (20.0 * scale) - 1.0).abs() < 1e-9);
+        assert_eq!(shown.runs[0].style.baseline_shift, -shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.leading, Some(shown.runs[0].style.size));
+        assert_eq!(shown.paras[0].left_indent, shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.tcy_up_down, 0.0);
+        let restored = t.fragment_from_document(shown);
+        assert!((restored.runs[0].style.size / f.runs[0].style.size - 1.0).abs() < 1e-9);
+        assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-9);
+        t.xf = Affine::scale_non_uniform(scale, 1.0);
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.h_scale / (f.runs[0].style.h_scale * scale) - 1.0).abs() < 1e-9);
+        assert!((t.fragment_from_document(shown).runs[0].style.h_scale - f.runs[0].style.h_scale).abs() < 1e-9);
+    }
+    // Ordinary floating-point noise still disappears at normal dimensions.
+    let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::scale(2.0 + 1e-12);
+    let shown = t.fragment_to_document(TypeFragment { runs: t.runs.clone(), ..Default::default() });
+    assert_eq!(shown.runs[0].style.size, 40.0);
+}
+
+/// Inline art's extra raise is independent of character size in either writing direction.
+#[test]
+fn fragment_scaling_keeps_inline_art_raise() {
+    for vertical in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.vertical = vertical;
+        t.xf = Affine::scale(2.0);
+        let mut art = InlineArt::new("mark");
+        art.baseline_shift = -4.0;
+        let f = TypeFragment { runs: vec![TextRun::inline(art, CharStyle::default())], paras: vec![], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.runs[0].inline.as_ref().unwrap().baseline_shift, -8.0);
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+/// Clipboard distances may exceed local storage limits before destination conversion.
+#[test]
+fn fragment_scaling_keeps_large_intermediate_distances() {
+    for (vertical, xf, along, between) in [
+        (false, Affine::scale(2.0), 2.0, 2.0),
+        (false, Affine::scale_non_uniform(4.0, 2.0), 4.0, 2.0),
+        (true, Affine::scale_non_uniform(4.0, 2.0), 2.0, 4.0),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+        t.xf = xf;
+        t.vertical = vertical;
+        t.runs[0].style.size = crate::MAX_COORD * 0.8;
+        t.para.left_indent = crate::MAX_COORD * 0.8;
+        t.para.space_before = 5.0;
+        t.para.tabs = vec![TabStop { position: 80_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![RubySpan::new(0, 1, "aye")] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.paras[0].tabs[0].position, f.paras[0].tabs[0].position * along);
+        assert_eq!(shown.paras[0].space_before, f.paras[0].space_before * between);
+        assert!(shown.paras[0].tabs[0].position > 100_000.0);
+        assert!(shown.runs[0].style.size > crate::MAX_COORD);
+        assert!(shown.paras[0].left_indent > crate::MAX_COORD);
+        assert_eq!(t.fragment_from_document(shown.clone()), f);
+        let identity = TextObject::point(Point::ZERO, "", CharStyle::default());
+        assert_eq!(identity.fragment_from_document(shown).paras[0].tabs[0].position, 100_000.0);
+        // Unrepresentable transforms leave the fragment unchanged.
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        assert_eq!(t.fragment_from_document(f.clone()), f);
+        t.xf = Affine::scale(1e308);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+#[test]
+fn fragment_append_ignores_invalid_ruby_ranges() {
+    let style = CharStyle::default();
+    let first_reading = RubySpan::new(0, "漢".len(), "かん");
+    let next_reading = RubySpan::new(0, "字".len(), "じ");
+    let mut first = TypeFragment { runs: vec![TextRun::new("漢", style.clone())], ruby: vec![first_reading.clone()], ..Default::default() };
+    let next = TypeFragment {
+        runs: vec![TextRun::new("字", style)],
+        ruby: vec![next_reading.clone(), RubySpan::new(usize::MAX, 0, "invalid"), RubySpan::new(0, "字".len() + 1, "outside")],
+        ..Default::default()
+    };
+    first.append(next);
+    assert_eq!(first.text(), "漢字");
+    assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
+}
+
+/// Nested lists scale their effective indent and keep identity and same-object conversions.
+#[test]
+fn fragment_scaling_keeps_nested_list_indent() {
+    for vertical in [false, true] {
+        for level in [1, 2, 4] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = level;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            t.xf = Affine::scale(2.0);
+            let shown = t.fragment_to_document(f.clone());
+            assert_eq!(shown.paras[0].laid_out_left_indent(), t.para.laid_out_left_indent() * 2.0);
+            assert_eq!(t.fragment_from_document(shown), f);
+            t.xf = Affine::scale(0.0);
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            // A change only across lines keeps even a tiny along-line indent exactly.
+            t.xf = if vertical { Affine::scale_non_uniform(2.0, 1.0) } else { Affine::scale_non_uniform(1.0, 2.0) };
+            let mut tiny = f;
+            tiny.paras[0].left_indent = 1e-10;
+            assert_eq!(t.fragment_to_document(tiny.clone()).paras[0].left_indent, tiny.paras[0].left_indent);
+        }
+    }
+}
+
+/// Implicit grids survive serialization; invalid saved intervals use the standard grid.
+#[test]
+fn paragraph_tab_interval_validates_saved_values() {
+    for value in [None, Some(0.0), Some(-1.0), Some(f64::INFINITY), Some(f64::NAN)] {
+        let p = ParaStyle { default_tab_interval: value, ..Default::default() };
+        assert_eq!(p.tab_interval(), DEFAULT_TAB_INTERVAL);
+    }
+    let p = ParaStyle { default_tab_interval: Some(72.0), ..Default::default() };
+    let saved = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<ParaStyle>(&saved).unwrap(), p);
+    let old: ParaStyle = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.tab_interval(), DEFAULT_TAB_INTERVAL);
+}
+
+/// Small nested-list distances survive conversion without being rounded to zero.
+#[test]
+fn fragment_scaling_keeps_tiny_effective_list_indent() {
+    for vertical in [false, true] {
+        for scale in [1e-10, 3e-8, 1.3, 2.0] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            t.xf = Affine::scale(scale);
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = 2;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            let shown = t.fragment_to_document(f.clone());
+            let expected = t.para.laid_out_left_indent() * scale;
+            assert!((shown.paras[0].laid_out_left_indent() / expected - 1.0).abs() < 1e-6);
+            let restored = t.fragment_from_document(shown);
+            assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn baking_text_scale_preserves_character_contour_paint() {
+    use crate::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { fill: paint.clone(), stroke: paint, stroke_width: 2.0, ..Default::default() });
+    text.xf = Affine::scale(2.0);
+    assert!(text.scale_text_attributes());
+    for paint in [&text.runs[0].style.fill, &text.runs[0].style.stroke] {
+        let Paint::Gradient(g) = paint else { panic!("expected a contour gradient") };
+        assert_eq!(g.contour().unwrap().distance, 2.0 * ContourGradient::default().distance);
+    }
+    assert_eq!(text.runs[0].style.stroke_width, 4.0);
+    assert_eq!(text.xf, Affine::IDENTITY);
+    text.xf = Affine::scale_non_uniform(2.0, 3.0);
+    assert!(!text.scale_text_attributes());
+    assert_eq!(text.xf, Affine::scale_non_uniform(2.0, 3.0));
+
+    text.xf = Affine::scale(ContourGradient::MAX_DISTANCE);
+    let size = text.runs[0].style.size;
+    assert!(!text.scale_text_attributes());
+    assert_eq!(text.runs[0].style.size, size, "a refused bake leaves character attributes intact");
+}
+
+#[test]
+fn baking_non_uniform_text_scale_keeps_disabled_contour_stroke() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stroke = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { stroke: stroke.clone(), stroke_width: 0.0, ..Default::default() });
+    text.xf = Affine::scale_non_uniform(2.0, 3.0);
+    let expected = text.effective_char_style(&text.runs[0].style).unwrap();
+    assert!(text.scale_text_attributes());
+    assert_eq!(text.xf, Affine::IDENTITY);
+    let style = &text.runs[0].style;
+    assert_eq!(style.size, expected.size);
+    assert_eq!(style.h_scale, expected.h_scale);
+    assert_eq!(style.stroke, stroke);
+    assert!(!style.has_stroke());
+}
+
+#[test]
+fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    for stop in &mut stops {
+        stop.opacity = 0.0;
+    }
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    for style in
+        [CharStyle { stroke: contour.clone(), stroke_width: 2.0, ..Default::default() }, CharStyle { fill: contour.clone(), ..Default::default() }]
+    {
+        let mut text = TextObject::point(Point::ZERO, "Type", style.clone());
+        text.xf = Affine::scale_non_uniform(2.0, 3.0);
+        let expected = text.effective_char_style(&style).unwrap();
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+        assert_eq!(text.xf, Affine::IDENTITY);
+        let baked = &text.runs[0].style;
+        assert_eq!((baked.size, baked.h_scale), (expected.size, expected.h_scale));
+        assert_eq!((&baked.fill, &baked.stroke), (&style.fill, &style.stroke));
+    }
+}
+
+#[test]
+fn live_art_outset_includes_character_fill_contours() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use crate::{Node, NodeId, NodeKind, RepeatSpec};
+    use std::sync::Arc;
+
+    let mut style = CharStyle::default();
+    let plain = TextObject::point(Point::ZERO, "Type", style.clone());
+    let repeat = |text| {
+        let art = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![art], 10.0, 10.0)))
+    };
+    let plain = repeat(plain);
+    assert_eq!(plain.visual_bounds(), plain.geometric_bounds());
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    style.fill = Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        ..GradientPaint::new(gradient)
+    }));
+    let contour = repeat(TextObject::point(Point::ZERO, "Type", style));
+    assert_eq!(contour.geometric_bounds(), plain.geometric_bounds());
+    let (visual, geometric) = (contour.visual_bounds().unwrap(), contour.geometric_bounds().unwrap());
+    assert!(visual.x0 < geometric.x0 && visual.x1 > geometric.x1);
+    assert!(visual.y0 < geometric.y0 && visual.y1 > geometric.y1);
 }

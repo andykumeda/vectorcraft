@@ -25,10 +25,15 @@ fn ids_stand_in_for_the_selection() {
         ("object.makePixelPerfect", json!({})),
     ] {
         let (mut s, id) = doc_with_rect();
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}: nothing selected and no ids");
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
         let mut p = params;
         p["ids"] = json!([id]);
         let r = s.execute(cmd, &p);
         assert!(r.is_ok(), "{cmd}: {r:?}");
+        let st = s.doc().unwrap();
+        assert_ne!(st.doc, before, "{cmd}: the object given is changed");
+        assert_eq!(st.history.undo.len(), undo + 1, "{cmd}: one undo step");
     }
 }
 
@@ -94,8 +99,47 @@ fn run_fresh(
     params: &serde_json::Value,
 ) -> (std::result::Result<serde_json::Value, String>, Option<std::sync::Arc<vectorcraft_doc::Document>>) {
     let (mut s, ..) = doc_with_type();
-    let r = s.execute(cmd, params).map_err(|e| e.to_string());
+    let r = s.execute(cmd, params).map(|v| without_plugin_effects(cmd, v)).map_err(|e| e.to_string());
     (r, s.doc().ok().map(|d| d.doc.clone()))
+}
+
+/// `cmd`'s result with the plug-in effects (`plugin.<id>`) taken out of `effect.list`'s catalog.
+/// The plug-in tests install and remove plug-ins in the process-wide registry while these
+/// comparisons run, so two runs of `effect.list` can list different plug-ins.
+fn without_plugin_effects(cmd: &str, mut r: serde_json::Value) -> serde_json::Value {
+    if cmd == "effect.list"
+        && let Some(catalog) = r.get_mut("catalog").and_then(serde_json::Value::as_array_mut)
+    {
+        catalog.retain(|e| !e["id"].as_str().is_some_and(|id| id.starts_with(vectorcraft_plugins::PREFIX)));
+    }
+    r
+}
+
+/// Whether two results of `cmd` are the same, apart from the plug-in effects in `effect.list`'s
+/// catalog ([`without_plugin_effects`]).
+fn same_without_plugin_effects(cmd: &str, x: &serde_json::Value, y: &serde_json::Value) -> bool {
+    if cmd == "effect.list" { without_plugin_effects(cmd, x.clone()) == without_plugin_effects(cmd, y.clone()) } else { x == y }
+}
+
+/// Two `effect.list` results that differ only in a plug-in effect in the catalog compare the same;
+/// a difference in a built-in effect, in `applied` or in `activeItem`, or in another command's
+/// result, does not.
+#[test]
+fn plugin_effects_are_left_out_of_the_effect_list_comparison() {
+    let list = |catalog: &[&str], applied: serde_json::Value, active: serde_json::Value| {
+        let catalog: Vec<_> = catalog.iter().map(|id| json!({"id": id, "label": id})).collect();
+        json!({"catalog": catalog, "applied": applied, "activeItem": active})
+    };
+    let base = list(&["stylize.dropShadow"], json!([]), json!(null));
+    let with_plugin = list(&["stylize.dropShadow", "plugin.test.glow"], json!([]), json!(null));
+    assert!(same_without_plugin_effects("effect.list", &base, &with_plugin));
+    assert!(same_without_plugin_effects("effect.list", &with_plugin, &base));
+    assert_eq!(without_plugin_effects("effect.list", with_plugin.clone()), base);
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&[], json!([]), json!(null))), "a built-in effect");
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&["stylize.dropShadow"], json!([{"id": 3}]), json!(null))), "applied");
+    assert!(!same_without_plugin_effects("effect.list", &base, &list(&["stylize.dropShadow"], json!([]), json!(0))), "activeItem");
+    assert!(!same_without_plugin_effects("object.transform", &base, &with_plugin), "another command");
+    assert_eq!(without_plugin_effects("object.transform", with_plugin.clone()), with_plugin);
 }
 
 /// Every command whose params description names both `id` and `ids` (`{ids?|id?}`, `{id?, ids?:
@@ -265,7 +309,7 @@ fn ids_and_selection(cmd: &str, picks: &[usize]) -> std::result::Result<bool, St
     with_ids["ids"] = json!(list);
     let (a, b) = (given.execute(cmd, &with_ids), selected.execute(cmd, &params));
     let same_result = match (&a, &b) {
-        (Ok(x), Ok(y)) => x == y,
+        (Ok(x), Ok(y)) => same_without_plugin_effects(cmd, x, y),
         (Err(x), Err(y)) => x.to_string() == y.to_string(),
         _ => false,
     };
@@ -329,6 +373,7 @@ fn ids_cases(d: u64) -> Vec<(&'static str, &'static str, serde_json::Value, Unse
         ("edit.colors.invert", "ids", json!({}), Selected),
         ("edit.colors.toCMYK", "ids", json!({}), Selected),
         ("edit.colors.toGrayscale", "ids", json!({}), Selected),
+        ("edit.colors.toIndexed", "ids", json!({}), Selected),
         ("edit.colors.toRGB", "ids", json!({}), Selected),
         ("edit.colors.saturate", "ids", json!({"intensity": 50}), Selected),
         ("edit.colors.adjustBalance", "ids", json!({"r": 20}), Selected),
@@ -337,7 +382,7 @@ fn ids_cases(d: u64) -> Vec<(&'static str, &'static str, serde_json::Value, Unse
         ("addon.color.filter", "ids", json!({"effect": "addon.color.invert"}), Selected),
         ("addon.color.applyNearestSwatch", "ids", json!({}), Selected),
         ("edit.colors.overprintBlack", "ids", json!({}), Selected),
-        ("edit.findReplace", "ids", json!({"find": "A", "replace": "B"}), Gives(json!({"count": 1}))),
+        ("edit.findReplace", "ids", json!({"find": "A", "replace": "B"}), Gives(json!({"count": 1, "replaced": 1}))),
         ("layer.highlight", "ids", json!({}), Fails("missing ids")),
         ("layer.move", "ids", json!({ "target": d }), Fails("missing ids")),
         ("library.add", "ids", json!({"kind": "graphic"}), Selected),
@@ -380,6 +425,12 @@ fn outcome(
     let r = s.execute(cmd, p).map_err(|e| e.to_string());
     let st = s.doc().unwrap();
     (r, (*st.doc).clone(), st.selection.clone(), st.history.undo.len())
+}
+
+/// The document, the selection and the undo history [`outcome`] runs its command on.
+fn untouched(selected: &[u64], slice: bool) -> (vectorcraft_doc::Document, vectorcraft_doc::Selection, usize) {
+    let (_, doc, selection, undo) = outcome("select.set", &json!({ "ids": selected }), selected, slice);
+    (doc, selection, undo)
 }
 
 /// With the rectangle apart (`d`) selected and with nothing selected, a list with an entry that is
@@ -433,12 +484,12 @@ fn an_ids_entry_that_is_not_an_id_is_refused_and_changes_nothing() {
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// With the rectangle apart (`d`) selected, the same commands with `ids` (or `slices`) left out and
-/// with it null do the same: what the selection's list does for the commands that take the
-/// selection, and the command's own default for the others (`object.slice.select` deselects the
-/// slices).
+/// With the rectangle apart (`d`) selected, the same commands with `ids` (or `slices`) left out do
+/// what the selection's list does for the commands that take the selection, and the command's own
+/// default for the others (`object.slice.select` deselects the slices). With it null they are
+/// refused, and the document, the selection and the undo history stay as they were.
 #[test]
-fn ids_left_out_or_null_take_the_selection_or_the_default() {
+fn ids_left_out_take_the_selection_or_the_default_and_null_is_refused() {
     let (_, [.., d], _) = doc_with_type();
     let mut failures = vec![];
     for (cmd, key, params, unset) in ids_cases(d) {
@@ -448,8 +499,9 @@ fn ids_left_out_or_null_take_the_selection_or_the_default() {
         let mut null = params.clone();
         null[key] = serde_json::Value::Null;
         let with_null = outcome(cmd, &null, &[d], slice);
-        if with_null != left_out {
-            failures.push(format!("{cmd} {key}: null does not do what leaving it out does ({:.160?})", left_out.0));
+        let untouched = untouched(&[d], slice);
+        if with_null.0.is_ok() || (&with_null.1, &with_null.2, with_null.3) != (&untouched.0, &untouched.1, untouched.2) {
+            failures.push(format!("{cmd} {key}: null is not refused, or changes something ({:.160?})", with_null.0));
         }
         let mut listed = params.clone();
         listed[key] = json!([d]);
@@ -467,12 +519,11 @@ fn ids_left_out_or_null_take_the_selection_or_the_default() {
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// The commands that read `ids` through [`cmd::checked_ids_or_selection`] take `ids: null` as left
-/// out: with the rectangle apart (`d`) or the type object (`t`) selected, null gives the same
-/// result or error, document, selection and undo history as leaving `ids` out. Print Ink Fixes
-/// runs in a CMYK document.
+/// The commands that read `ids` through [`cmd::checked_ids_or_selection`] refuse `ids: null`: with
+/// the rectangle apart (`d`) or the type object (`t`) selected, null is an error, and the document,
+/// the selection and the undo history stay as they were. Print Ink Fixes runs in a CMYK document.
 #[test]
-fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
+fn ids_null_is_refused_in_every_command_that_falls_back_to_the_selection() {
     let (_, [.., d], t) = doc_with_type();
     let mut failures = vec![];
     let (rect, both, text) = (&[d][..], &[d, t][..], &[t][..]);
@@ -481,8 +532,10 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.arrange.sort", json!({"by": "area", "apply": "x"}), both),
         ("addon.cleanup.simplify", json!({}), rect),
         ("addon.cleanup.deepUngroup", json!({}), rect),
+        ("addon.cleanup.releaseAll", json!({}), rect),
         ("addon.cleanup.rejoin", json!({}), rect),
         ("addon.color.nearestSwatch", json!({}), rect),
+        ("addon.color.randomFill", json!({"seed": 1}), rect),
         ("addon.pathtools.cornerSet", json!({"radius": 2}), rect),
         ("addon.pathtools.cornerRemove", json!({}), rect),
         ("addon.pathtools.shape.convert", json!({}), rect),
@@ -503,25 +556,20 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.cleanup.alignInPlace", json!({"align": "left"}), text),
     ];
     for (cmd, params, selected) in cases {
-        let left_out = outcome(cmd, &params, selected, false);
         let mut null = params.clone();
         null["ids"] = serde_json::Value::Null;
         let with_null = outcome(cmd, &null, selected, false);
-        if with_null != left_out {
-            failures.push(format!("{cmd}: null gives {:.160?}; left out gives {:.160?}", with_null.0, left_out.0));
+        let untouched = untouched(selected, false);
+        if with_null.0.is_ok() || (&with_null.1, &with_null.2, with_null.3) != (&untouched.0, &untouched.1, untouched.2) {
+            failures.push(format!("{cmd}: null is not refused, or changes something ({:.160?})", with_null.0));
         }
     }
-    let print_fixes = |p: &serde_json::Value| {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk", "created": null})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-        let r = s.execute("addon.color.printFixes", p).map_err(|e| e.to_string());
-        let st = s.doc().unwrap();
-        (r, (*st.doc).clone(), st.selection.clone(), st.history.undo.len())
-    };
-    let (left_out, with_null) = (print_fixes(&json!({"inkLimit": 200})), print_fixes(&json!({"inkLimit": 200, "ids": null})));
-    if with_null != left_out {
-        failures.push(format!("addon.color.printFixes: null gives {:.160?}; left out gives {:.160?}", with_null.0, left_out.0));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk", "created": null})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let before = (*s.doc().unwrap().doc).clone();
+    if s.execute("addon.color.printFixes", &json!({"inkLimit": 200, "ids": null})).is_ok() || *s.doc().unwrap().doc != before {
+        failures.push("addon.color.printFixes: null is not refused, or changes something".to_string());
     }
     assert!(failures.is_empty(), "{} fail:\n{}", failures.len(), failures.join("\n"));
 }

@@ -2,9 +2,9 @@
 //! Rectangle, Rounded Rectangle and Ellipse tools work along, and General › Corner Radius is the
 //! Rounded Rectangle tool's radius (G12, #394, first batch).
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
-use vectorcraft_geom::{Point, Vec2};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -115,6 +115,9 @@ fn constrain_angle_draws_boxes_along_the_turned_axes() {
     let mut s = new_doc();
     set_pref(&mut s, "constrainAngle", json!(90));
     for tool in ["rectangle", "ellipse"] {
+        // The shape drawn before stays selected, and a press on its box's corner handle would
+        // scale it instead of drawing.
+        s.execute("select.none", &json!({})).unwrap();
         s.select_tool(tool, ViewInfo::default()).unwrap();
         // 60 right and 20 down on the page: along axes turned 90°, 20 wide and 60 high.
         gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 130.0, 110.0), (Drag, 160.0, 120.0), (Up, 160.0, 120.0)]);
